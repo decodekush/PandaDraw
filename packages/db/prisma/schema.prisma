@@ -3,19 +3,19 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
   directUrl = env("DIRECT_URL")
 }
 
 model User {
-  id       String @id @default(uuid())
-  email    String @unique
-  password String
-  name     String
-  photo    String?
-  rooms    Room[]
-  chats    Chat[]
+  id        String   @id @default(uuid())
+  email     String   @unique
+  password  String
+  name      String
+  photo     String?
+  createdAt DateTime @default(now())
+  rooms     Room[]
 }
 
 model Room {
@@ -24,14 +24,10 @@ model Room {
   createdAt DateTime @default(now())
   adminId   String
   admin     User     @relation(fields: [adminId], references: [id])
-  chats     Chat[]
 }
 
-model Chat {
-  id      Int    @id @default(autoincrement())
-  roomId  Int
-  message String
-  userId  String
-  room    Room   @relation(fields: [roomId], references: [id])
-  user    User   @relation(fields: [userId], references: [id])
+model BoardSnapshot {
+  roomKey   String   @id
+  data      Json
+  updatedAt DateTime @updatedAt
 }

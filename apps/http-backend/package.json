@@ -1,12 +1,14 @@
 {
   "name": "http-backend",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "PandaDraw HTTP API for authentication, rooms, and board inspection",
+  "main": "./dist/index.js",
   "scripts": {
     "build": "tsc -b",
+    "check-types": "tsc --noEmit",
     "start": "node ./dist/index.js",
-    "dev": "npm run build && npm run start"
+    "dev": "pnpm run build && pnpm run start",
+    "test": "vitest run"
   },
   "dependencies": {
     "@repo/backend-common": "workspace:*",
@@ -19,8 +21,10 @@
     "jsonwebtoken": "^9.0.3"
   },
   "devDependencies": {
+    "@repo/typescript-config": "workspace:*",
     "@types/express": "^5.0.6",
-    "@repo/typescript-config": "workspace:*"
+    "@types/node": "^22.15.3",
+    "vitest": "^3.1.0"
   },
   "keywords": [],
   "author": "",
