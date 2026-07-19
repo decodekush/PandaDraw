@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { compareTs } from '../src/clock';
-import { WhiteboardDoc } from '../src/doc';
+import { describe, expect, it, vi } from 'vitest';
+import { LamportClock, compareTs } from '../src/clock';
+import { WhiteboardDoc, type DocChangeEvent } from '../src/doc';
 import { keyBetween } from '../src/fracindex';
+import { Subject } from '../src/observer';
 import type { Op } from '../src/types';
 
 /** Deterministic PRNG so shuffle-based convergence tests are reproducible. */
@@ -13,11 +14,7 @@ function lcg(seed: number) {
   };
 }
 
-/**
- * Order-independent serialization for equality checks: replica state is a set
- * of (shape, field, value, ts) facts, but Map iteration order reflects op
- * arrival order, so plain JSON.stringify would flag equal states as different.
- */
+/** Order-independent serialization for equality checks. */
 function canonical(doc: WhiteboardDoc): string {
   const snap = doc.serialize();
   const sorted: Record<string, Record<string, unknown>> = {};
@@ -41,15 +38,61 @@ function shuffled<T>(arr: T[], rand: () => number): T[] {
   return out;
 }
 
-describe('timestamps', () => {
+describe('timestamps & Lamport clock', () => {
   it('orders by counter, then site id', () => {
     expect(compareTs({ c: 1, site: 'b' }, { c: 2, site: 'a' })).toBeLessThan(0);
     expect(compareTs({ c: 2, site: 'a' }, { c: 2, site: 'b' })).toBeLessThan(0);
     expect(compareTs({ c: 2, site: 'b' }, { c: 2, site: 'b' })).toBe(0);
   });
+
+  it('fast-forwards on larger remote clocks and never regresses on stale clocks', () => {
+    const clock = new LamportClock('site-1');
+    expect(clock.tick()).toEqual({ c: 1, site: 'site-1' });
+    clock.observe({ c: 50, site: 'site-2' });
+    expect(clock.current).toBe(50);
+    expect(clock.tick()).toEqual({ c: 51, site: 'site-1' });
+    clock.observe({ c: 12, site: 'site-3' });
+    expect(clock.current).toBe(51);
+  });
 });
 
-describe('LWW register semantics', () => {
+describe('Observer Subject & WhiteboardDoc notifications', () => {
+  it('notifies active subscribers and supports idempotent unsubscribe', () => {
+    const subject = new Subject<number>();
+    const spyA = vi.fn();
+    const spyB = vi.fn();
+    const unsubA = subject.subscribe(spyA);
+    subject.subscribe(spyB);
+
+    subject.notify(1);
+    unsubA();
+    unsubA();
+    subject.notify(2);
+
+    expect(spyA).toHaveBeenCalledTimes(1);
+    expect(spyA).toHaveBeenCalledWith(1);
+    expect(spyB).toHaveBeenCalledTimes(2);
+    expect(subject.listenerCount).toBe(1);
+  });
+
+  it('emits consolidated change events only when ops actually win LWW', () => {
+    const doc = new WhiteboardDoc('site-a');
+    const events: DocChangeEvent[] = [];
+    doc.subscribe((ev) => events.push(ev));
+
+    const ops = doc.set('s1', { type: 'rect', x: 10, y: 20, w: 50, h: 50, color: '#8ab6f9', z: 'V' });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.source).toBe('local');
+    expect(events[0]?.changedIds.has('s1')).toBe(true);
+    expect(events[0]?.appliedOps).toHaveLength(7);
+
+    // Replaying identical ops must not emit spurious observer notifications.
+    expect(doc.applyAll(ops, 'remote')).toBe(false);
+    expect(events).toHaveLength(1);
+  });
+});
+
+describe('LWW register semantics & tombstones', () => {
   it('later timestamp wins regardless of arrival order', () => {
     const early: Op = { id: 's1', field: 'x', value: 10, ts: { c: 1, site: 'a' } };
     const late: Op = { id: 's1', field: 'x', value: 99, ts: { c: 5, site: 'b' } };
@@ -74,7 +117,6 @@ describe('LWW register semantics', () => {
     const d2 = new WhiteboardDoc('t2');
     d2.applyAll([fromB, fromA]);
 
-    // 'zzz' > 'aaa', so blue wins on both replicas no matter the order.
     expect(d1.getField('s1', 'color')).toBe('blue');
     expect(d2.getField('s1', 'color')).toBe('blue');
   });
@@ -87,11 +129,30 @@ describe('LWW register semantics', () => {
     expect(doc.apply({ ...op })).toBe(false);
     expect(doc.getField('s1', 'x')).toBe(42);
   });
+
+  it('handles partial field arrival until type is materialized and supports delete undo', () => {
+    const doc = new WhiteboardDoc('t');
+    doc.apply({ id: 's1', field: 'x', value: 120, ts: { c: 1, site: 'a' } });
+    expect(doc.getShape('s1')).toBeUndefined();
+
+    doc.apply({ id: 's1', field: 'type', value: 'rect', ts: { c: 2, site: 'a' } });
+    doc.apply({ id: 's1', field: 'z', value: 'V', ts: { c: 3, site: 'a' } });
+    expect(doc.getShape('s1')?.x).toBe(120);
+
+    doc.set('s1', { deleted: true });
+    expect(doc.getShape('s1')).toBeUndefined();
+    expect(doc.totalEntries).toBe(1);
+    expect(doc.liveShapeCount).toBe(0);
+
+    // Undo sets deleted=false at a newer Lamport clock, reviving cleanly.
+    doc.set('s1', { deleted: false });
+    expect(doc.getShape('s1')?.x).toBe(120);
+    expect(doc.liveShapeCount).toBe(1);
+  });
 });
 
 describe('replica convergence', () => {
   it('replicas converge under arbitrary interleavings of the same op set', () => {
-    // Three replicas generate ops concurrently (no sync in between).
     const sites = ['alpha', 'beta', 'gamma'].map((s) => new WhiteboardDoc(s));
     const rand = lcg(42);
     const allOps: Op[] = [];
@@ -116,22 +177,21 @@ describe('replica convergence', () => {
   });
 
   it('offline divergence merges to the same state in both directions', () => {
-    // A and B start synced on one rectangle.
     const a = new WhiteboardDoc('site-a');
     const create = a.set('r1', { type: 'rect', x: 0, y: 0, w: 100, h: 80, color: 'red', z: 'V' });
     const b = new WhiteboardDoc('site-b');
     b.applyAll(create);
 
-    // Both go offline: A moves the shape and adds a note; B recolors it.
-    const aOps = [...a.set('r1', { x: 250, y: 300 }), ...a.set('n1', { type: 'note', x: 5, y: 5, w: 50, h: 50, color: 'yellow', text: 'hi', z: 'l' })];
+    const aOps = [
+      ...a.set('r1', { x: 250, y: 300 }),
+      ...a.set('n1', { type: 'note', x: 5, y: 5, w: 50, h: 50, color: 'yellow', text: 'hi', z: 'l' }),
+    ];
     const bOps = b.set('r1', { color: 'green' });
 
-    // Reconnect: exchange op sets in opposite orders.
     a.applyAll(bOps);
     b.applyAll(aOps);
 
     expect(canonical(a)).toBe(canonical(b));
-    // Non-conflicting fields both survive the merge.
     expect(a.getShape('r1')).toMatchObject({ x: 250, y: 300, color: 'green' });
     expect(a.getShape('n1')?.text).toBe('hi');
   });
@@ -142,13 +202,12 @@ describe('replica convergence', () => {
     const b = new WhiteboardDoc('site-b');
     b.applyAll(create);
 
-    const move = b.set('r1', { x: 500 }); // concurrent with the delete below
+    const move = b.set('r1', { x: 500 });
     const del = a.set('r1', { deleted: true });
 
     a.applyAll(move);
     b.applyAll(del);
 
-    // Tombstone hides the shape on both; the move still merged underneath it.
     expect(a.getShape('r1')).toBeUndefined();
     expect(b.getShape('r1')).toBeUndefined();
     expect(canonical(a)).toBe(canonical(b));
@@ -165,15 +224,36 @@ describe('replica convergence', () => {
     const snapB = b.serialize();
 
     a.merge(snapB);
-    a.merge(snapB); // duplicate merge must be a no-op
+    a.merge(snapB);
     b.merge(snapA);
 
     expect(canonical(a)).toBe(canonical(b));
     expect(a.merge(snapB)).toBe(false);
   });
+
+  it('concurrent same-gap fractional index insertions still order identically across replicas', () => {
+    const a = new WhiteboardDoc('site-a');
+    const b = new WhiteboardDoc('site-b');
+    const shared = a.set('base', { type: 'rect', x: 0, y: 0, w: 10, h: 10, color: '#fff', z: 'V' });
+    b.applyAll(shared);
+
+    // Both clients independently call keyBetween('V', null) -> identical key 'l'
+    const zA = keyBetween(a.maxZ(), null);
+    const zB = keyBetween(b.maxZ(), null);
+    expect(zA).toBe(zB);
+
+    const opsA = a.set('shape-z', { type: 'rect', x: 1, y: 1, w: 10, h: 10, color: '#f00', z: zA });
+    const opsB = b.set('shape-a', { type: 'rect', x: 2, y: 2, w: 10, h: 10, color: '#0f0', z: zB });
+
+    a.applyAll(opsB);
+    b.applyAll(opsA);
+
+    expect(a.getShapes().map((s) => s.id)).toEqual(['base', 'shape-a', 'shape-z']);
+    expect(b.getShapes().map((s) => s.id)).toEqual(['base', 'shape-a', 'shape-z']);
+  });
 });
 
-describe('fractional indexing', () => {
+describe('fractional indexing & baseline scale diagnostics', () => {
   it('keyBetween always produces a key strictly inside the gap', () => {
     const rand = lcg(7);
     let keys = [keyBetween(null, null)];
@@ -197,8 +277,43 @@ describe('fractional indexing', () => {
     }
   });
 
-  it('rejects inverted bounds', () => {
+  it('rejects inverted bounds and trailing zeros', () => {
     expect(() => keyBetween('b', 'a')).toThrow();
     expect(() => keyBetween('a', 'a')).toThrow();
+    expect(() => keyBetween('10', null)).toThrow();
+  });
+
+  it('handles 100 left-edge prepends with bounded monotonic growth', () => {
+    let head = keyBetween(null, null);
+    for (let i = 0; i < 100; i++) {
+      const prev = keyBetween(null, head);
+      expect(prev < head).toBe(true);
+      expect(prev.endsWith('0')).toBe(false);
+      head = prev;
+    }
+    expect(head.length).toBeLessThanOrEqual(25);
+  });
+
+  it('records baseline tombstone retention and getShapes projection characteristics', () => {
+    const doc = new WhiteboardDoc('bench-site');
+    for (let i = 0; i < 500; i++) {
+      const id = `s-${i}`;
+      doc.set(id, {
+        type: 'rect',
+        x: i,
+        y: i,
+        w: 40,
+        h: 40,
+        color: '#8ab6f9',
+        z: keyBetween(doc.maxZ(), null),
+      });
+      if (i < 400) {
+        doc.set(id, { deleted: true });
+      }
+    }
+    expect(doc.liveShapeCount).toBe(100);
+    expect(doc.totalEntries).toBe(500);
+    const snapshotBytes = Buffer.byteLength(JSON.stringify(doc.serialize()), 'utf8');
+    expect(snapshotBytes).toBeGreaterThan(50_000);
   });
 });
