@@ -46,12 +46,15 @@ export interface CursorPos {
 export type SerializedDoc = Record<string, Record<string, [unknown, number, string]>>;
 
 export type ClientMsg =
-  | { t: 'hello'; user: UserInfo; roomId?: string }
-  | { t: 'ops'; ops: Op[]; roomId?: string }
-  | { t: 'presence'; cursor: CursorPos | null; roomId?: string };
+  | { t: 'hello'; user: UserInfo; roomId?: string; lastSeq?: number; binary?: boolean }
+  | { t: 'ops'; ops: Op[]; roomId?: string; batchId?: string }
+  | { t: 'presence'; cursor: CursorPos | null; roomId?: string }
+  | { t: 'leave_room'; roomId?: string };
 
 export type ServerMsg =
-  | { t: 'snapshot'; doc: SerializedDoc; users: UserInfo[]; roomId?: string }
-  | { t: 'ops'; ops: Op[]; roomId?: string }
+  | { t: 'snapshot'; doc: SerializedDoc; users: UserInfo[]; roomId?: string; seq?: number }
+  | { t: 'delta_sync'; baseSeq: number; seq: number; ops: Op[]; users: UserInfo[]; roomId?: string }
+  | { t: 'ops'; ops: Op[]; roomId?: string; seq?: number }
+  | { t: 'ack'; batchId: string; seq: number; roomId?: string }
   | { t: 'presence'; user: UserInfo; cursor: CursorPos | null; roomId?: string }
   | { t: 'leave'; userId: string; roomId?: string };

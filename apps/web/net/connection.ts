@@ -1,9 +1,19 @@
-import type { ClientMsg, CursorPos, Op, ServerMsg, UserInfo } from "@repo/crdt";
+import {
+  decodeServerMsg,
+  encodeClientMsg,
+  isBinaryFrame,
+  type ClientMsg,
+  type CursorPos,
+  type Op,
+  type ServerMsg,
+  type UserInfo,
+} from "@repo/crdt";
 
 export type ConnStatus = "connecting" | "online" | "offline" | "paused";
 
 export interface SocketLike {
   readonly readyState: number;
+  binaryType?: string;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onclose: ((ev: unknown) => void) | null;
@@ -17,8 +27,8 @@ export type SocketFactory = (url: string) => SocketLike;
 const WS_OPEN = 1;
 
 /**
- * Persistent WebSocket client with an offline outbox, exponential backoff
- * reconnect, and room-scoped multiplexing.
+ * Persistent WebSocket client with binary wire framing, an offline outbox,
+ * exponential backoff reconnect, and room-scoped multiplexing.
  */
 export class Connection {
   pending: Op[];
@@ -59,6 +69,7 @@ export class Connection {
 
     try {
       const ws = this.socketFactory(url);
+      ws.binaryType = "arraybuffer";
       this.ws = ws;
 
       ws.onopen = () => {
@@ -67,7 +78,12 @@ export class Connection {
           return;
         }
         this.retryDelay = 500;
-        this.send({ t: "hello", user: this.user, roomId: this.roomId });
+        this.send({
+          t: "hello",
+          user: this.user,
+          roomId: this.roomId,
+          binary: true,
+        });
 
         if (this.pending.length > 0) {
           this.send({ t: "ops", ops: this.pending, roomId: this.roomId });
@@ -78,12 +94,21 @@ export class Connection {
 
       ws.onmessage = (ev) => {
         try {
-          const raw =
-            typeof ev.data === "string"
+          if (typeof ev.data === "string") {
+            this.onMessage(JSON.parse(ev.data) as ServerMsg);
+            return;
+          }
+          const bytes =
+            ev.data instanceof Uint8Array
               ? ev.data
-              : new TextDecoder().decode(ev.data as ArrayBuffer);
-          const parsed = JSON.parse(raw) as ServerMsg;
-          this.onMessage(parsed);
+              : new Uint8Array(ev.data as ArrayBuffer);
+          if (isBinaryFrame(bytes)) {
+            this.onMessage(decodeServerMsg(bytes));
+          } else {
+            this.onMessage(
+              JSON.parse(new TextDecoder().decode(bytes)) as ServerMsg
+            );
+          }
         } catch {
           // Ignore malformed frames
         }
@@ -156,9 +181,7 @@ export class Connection {
     if (this.ws) {
       if (this.ws.readyState === WS_OPEN) {
         try {
-          this.ws.send(
-            JSON.stringify({ type: "leave_room", roomId: this.roomId })
-          );
+          this.send({ t: "leave_room", roomId: this.roomId });
         } catch {
           // Ignore send errors during teardown
         }
@@ -170,7 +193,7 @@ export class Connection {
 
   private send(msg: ClientMsg): void {
     if (this.ws?.readyState === WS_OPEN) {
-      this.ws.send(JSON.stringify(msg));
+      this.ws.send(encodeClientMsg(msg));
     }
   }
 

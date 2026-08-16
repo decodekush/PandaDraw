@@ -1,42 +1,64 @@
 /**
  * Headless demo peer for PandaDraw.
  *
- * Connects to ws://localhost:8080 as "Demo Panda", joins the room,
- * drops a sticky note and a rectangle on the board, and glides its cursor
- * in a lissajous loop for ~45 seconds so you can see live collaboration.
+ * Connects to ws://localhost:8080 as "Demo Panda", joins the room using the
+ * compact binary wire codec, drops a sticky note and a rectangle on the board,
+ * and glides its cursor in a lissajous loop for ~45 seconds.
  *
  * Run with:  pnpm demo:peer [roomId]
  */
 import WebSocket from "ws";
-import { WhiteboardDoc, keyBetween } from "@repo/crdt";
+import {
+  WhiteboardDoc,
+  decodeServerMsg,
+  encodeClientMsg,
+  isBinaryFrame,
+  keyBetween,
+} from "@repo/crdt";
 import type { ClientMsg, ServerMsg, UserInfo } from "@repo/crdt";
 
 const roomId = process.argv[2] || "1";
-const user: UserInfo = { id: "demo-panda", name: "Demo Panda 🐼", color: "#c084fc" };
+const user: UserInfo = {
+  id: "demo-panda",
+  name: "Demo Panda 🐼",
+  color: "#c084fc",
+};
 const doc = new WhiteboardDoc(user.id);
 const url = process.env.WS_URL ?? "ws://localhost:8080";
 const durationMs = Number(process.env.DURATION_MS ?? 45_000);
 
 const ws = new WebSocket(url);
-const send = (msg: ClientMsg) => ws.send(JSON.stringify(msg));
+ws.binaryType = "arraybuffer";
+const send = (msg: ClientMsg) => ws.send(encodeClientMsg(msg), { binary: true });
 
 ws.on("open", () => {
   console.log(`Connected to ${url} as ${user.name} in room ${roomId}`);
-  send({ t: "hello", user, roomId });
+  send({ t: "hello", user, roomId, binary: true });
 });
 
-ws.on("message", (raw: WebSocket.RawData) => {
+ws.on("message", (raw: WebSocket.RawData, isBinary: boolean) => {
   let msg: ServerMsg;
   try {
-    msg = JSON.parse(String(raw)) as ServerMsg;
+    if (isBinary) {
+      const bytes =
+        raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+      msg = isBinaryFrame(bytes)
+        ? decodeServerMsg(bytes)
+        : (JSON.parse(new TextDecoder().decode(bytes)) as ServerMsg);
+    } else {
+      msg = JSON.parse(String(raw)) as ServerMsg;
+    }
   } catch {
     return;
   }
 
-  if (msg.t !== "snapshot") return;
+  if (msg.t !== "snapshot" && msg.t !== "delta_sync") return;
 
-  // Merge current board state
-  doc.merge(msg.doc);
+  if (msg.t === "snapshot") {
+    doc.merge(msg.doc);
+  } else {
+    doc.applyAll(msg.ops, "remote");
+  }
 
   const zNote = keyBetween(doc.maxZ(), null);
   const noteOps = doc.set(`demo-note-${Date.now()}`, {
@@ -46,7 +68,7 @@ ws.on("message", (raw: WebSocket.RawData) => {
     w: 220,
     h: 120,
     color: "#facc15",
-    text: "🐼 Hello from Demo Panda! Real-time CRDT sync is working seamlessly.",
+    text: "🐼 Hello from Demo Panda! Binary CRDT sync is working seamlessly.",
     z: zNote,
   });
 

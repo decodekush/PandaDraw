@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientMsg, ServerMsg } from "@repo/crdt";
+import {
+  decodeClientMsg,
+  encodeServerMsg,
+  isBinaryFrame,
+  type ClientMsg,
+  type ServerMsg,
+} from "@repo/crdt";
 import type { SocketLike } from "../net/connection";
 import { BoardStore, type StorageLike } from "../store/board-store";
 
@@ -30,15 +36,20 @@ class MockSocket implements SocketLike {
   }
 
   send(data: string | ArrayBuffer | Uint8Array): void {
-    const str =
-      typeof data === "string"
-        ? data
-        : new TextDecoder().decode(data as Uint8Array);
-    this.sent.push(JSON.parse(str) as ClientMsg);
+    if (typeof data === "string") {
+      this.sent.push(JSON.parse(data) as ClientMsg);
+      return;
+    }
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (isBinaryFrame(bytes)) {
+      this.sent.push(decodeClientMsg(bytes));
+    } else {
+      this.sent.push(JSON.parse(new TextDecoder().decode(bytes)) as ClientMsg);
+    }
   }
 
   receive(msg: ServerMsg): void {
-    this.onmessage?.({ data: JSON.stringify(msg) });
+    this.onmessage?.({ data: encodeServerMsg(msg) });
   }
 
   close(): void {

@@ -2,8 +2,13 @@ import type { AddressInfo } from "node:net";
 import jwt from "jsonwebtoken";
 import { WebSocket, WebSocketServer } from "ws";
 import { JWT_SECRET } from "@repo/backend-common/config";
-import { WhiteboardDoc } from "@repo/crdt";
-import type { CursorPos, Op, ServerMsg, UserInfo } from "@repo/crdt";
+import {
+  WhiteboardDoc,
+  decodeClientMsg,
+  encodeServerMsg,
+  isBinaryFrame,
+} from "@repo/crdt";
+import type { ClientMsg, CursorPos, Op, ServerMsg, UserInfo } from "@repo/crdt";
 import { InMemoryBoardStorage, type BoardStorage } from "./storage";
 
 export interface WsServerOptions {
@@ -26,6 +31,7 @@ interface ClientSession {
   user: UserInfo | null;
   rooms: Set<string>;
   tokenUserId: string | null;
+  prefersBinary: boolean;
   queue: Promise<void>;
 }
 
@@ -126,7 +132,11 @@ export function createWhiteboardWsServer(
   }
 
   function send(ws: WebSocket, msg: ServerMsg) {
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const session = sessions.get(ws);
+    if (session?.prefersBinary) {
+      ws.send(encodeServerMsg(msg), { binary: true });
+    } else {
       ws.send(JSON.stringify(msg));
     }
   }
@@ -139,10 +149,18 @@ export function createWhiteboardWsServer(
     const usersInRoom = roomUsers.get(roomId);
     if (!usersInRoom) return;
 
-    const data = JSON.stringify(msg);
+    let jsonData: string | null = null;
+    let binData: Uint8Array | null = null;
     for (const client of usersInRoom.keys()) {
       if (client !== from && client.readyState === WebSocket.OPEN) {
-        client.send(data);
+        const session = sessions.get(client);
+        if (session?.prefersBinary) {
+          binData ??= encodeServerMsg(msg);
+          client.send(binData, { binary: true });
+        } else {
+          jsonData ??= JSON.stringify(msg);
+          client.send(jsonData);
+        }
       }
     }
   }
@@ -188,24 +206,48 @@ export function createWhiteboardWsServer(
       user: null,
       rooms: new Set<string>(),
       tokenUserId,
+      prefersBinary: false,
       queue: Promise.resolve(),
     };
     sessions.set(ws, session);
 
-    ws.on("message", (raw) => {
+    ws.on("message", (raw, isBinary) => {
       session.queue = session.queue.then(async () => {
-        let rawObj: Record<string, unknown>;
+        let msg: ClientMsg | null = null;
+        let legacyType: string | null = null;
+        let legacyRaw: Record<string, unknown> | null = null;
+
         try {
-          rawObj = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (isBinary) {
+            const bytes =
+              raw instanceof Uint8Array
+                ? raw
+                : Array.isArray(raw)
+                  ? Buffer.concat(raw)
+                  : new Uint8Array(raw as ArrayBuffer);
+            if (isBinaryFrame(bytes)) {
+              session.prefersBinary = true;
+              msg = decodeClientMsg(bytes);
+            }
+          } else {
+            const rawObj = JSON.parse(String(raw)) as Record<string, unknown>;
+            legacyRaw = rawObj;
+            legacyType = String(rawObj.t ?? rawObj.type ?? "");
+            if (rawObj.binary === true) session.prefersBinary = true;
+          }
         } catch {
           return;
         }
 
-        const t = String(rawObj.t ?? rawObj.type ?? "");
+        const t = msg ? msg.t : legacyType;
 
         if (t === "hello" || t === "join_room") {
-          const roomId = String(rawObj.roomId ?? "default");
-          const rawUser = rawObj.user as Partial<UserInfo> | undefined;
+          const helloMsg = msg?.t === "hello" ? msg : null;
+          const roomId = String(helloMsg?.roomId ?? legacyRaw?.roomId ?? "default");
+          const rawUser =
+            helloMsg?.user ?? (legacyRaw?.user as Partial<UserInfo> | undefined);
+          if (helloMsg?.binary) session.prefersBinary = true;
+
           const user: UserInfo = {
             id:
               rawUser?.id ||
@@ -253,10 +295,11 @@ export function createWhiteboardWsServer(
         }
 
         if (t === "ops") {
+          const opsMsg = msg?.t === "ops" ? msg : null;
           const roomId = String(
-            rawObj.roomId ?? [...session.rooms][0] ?? "default"
+            opsMsg?.roomId ?? legacyRaw?.roomId ?? [...session.rooms][0] ?? "default"
           );
-          const rawOps = rawObj.ops;
+          const rawOps = opsMsg ? opsMsg.ops : legacyRaw?.ops;
           if (!Array.isArray(rawOps) || rawOps.length === 0) return;
 
           const ops = rawOps.filter(isValidOp);
@@ -276,14 +319,15 @@ export function createWhiteboardWsServer(
         }
 
         if (t === "presence") {
+          const pMsg = msg?.t === "presence" ? msg : null;
           const roomId = String(
-            rawObj.roomId ?? [...session.rooms][0] ?? "default"
+            pMsg?.roomId ?? legacyRaw?.roomId ?? [...session.rooms][0] ?? "default"
           );
           if (session.user) {
             broadcastToRoom(roomId, ws, {
               t: "presence",
               user: session.user,
-              cursor: (rawObj.cursor as CursorPos | null) ?? null,
+              cursor: pMsg ? pMsg.cursor : ((legacyRaw?.cursor as CursorPos | null) ?? null),
               roomId,
             });
           }
@@ -291,7 +335,8 @@ export function createWhiteboardWsServer(
         }
 
         if (t === "leave_room") {
-          const roomId = String(rawObj.roomId ?? "");
+          const lMsg = msg?.t === "leave_room" ? msg : null;
+          const roomId = String(lMsg?.roomId ?? legacyRaw?.roomId ?? "");
           if (roomId) {
             session.rooms.delete(roomId);
             removeUserFromRoom(ws, roomId);

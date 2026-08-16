@@ -1,7 +1,13 @@
 import jwt from "jsonwebtoken";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { WhiteboardDoc, keyBetween } from "@repo/crdt";
+import {
+  WhiteboardDoc,
+  decodeServerMsg,
+  encodeClientMsg,
+  isBinaryFrame,
+  keyBetween,
+} from "@repo/crdt";
 import type { ClientMsg, ServerMsg, UserInfo } from "@repo/crdt";
 import { PrismaClient } from "@repo/db/client";
 import { createWhiteboardWsServer, type WhiteboardWsServer } from "../src/server";
@@ -371,6 +377,87 @@ describe("ws-backend integration & Postgres persistence", () => {
 
       await writer.close();
       await reconnecting.close();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("synchronizes rooms using compact binary frames and slashes wire bytes", async () => {
+    const roomKey = `bin-room-${runId}`;
+    createdRooms.push(roomKey);
+
+    const server = createWhiteboardWsServer({
+      port: 0,
+      storage: new PostgresBoardStorage(testPrisma),
+    });
+
+    try {
+      const port = server.getPort();
+      const wsA = new WebSocket(`ws://127.0.0.1:${port}`);
+      const wsB = new WebSocket(`ws://127.0.0.1:${port}`);
+      wsA.binaryType = "arraybuffer";
+      wsB.binaryType = "arraybuffer";
+
+      await Promise.all([
+        new Promise<void>((r) => wsA.once("open", () => r())),
+        new Promise<void>((r) => wsB.once("open", () => r())),
+      ]);
+
+      const receivedB: ServerMsg[] = [];
+      let bytesB = 0;
+      wsB.on("message", (raw, isBinary) => {
+        expect(isBinary).toBe(true);
+        const bytes = new Uint8Array(raw as ArrayBuffer);
+        bytesB += bytes.byteLength;
+        expect(isBinaryFrame(bytes)).toBe(true);
+        receivedB.push(decodeServerMsg(bytes));
+      });
+
+      wsA.send(
+        encodeClientMsg({
+          t: "hello",
+          user: { id: "bin-a", name: "Bin A", color: "#8ab6f9" },
+          roomId: roomKey,
+          binary: true,
+        })
+      );
+      wsB.send(
+        encodeClientMsg({
+          t: "hello",
+          user: { id: "bin-b", name: "Bin B", color: "#34d399" },
+          roomId: roomKey,
+          binary: true,
+        })
+      );
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      const docA = new WhiteboardDoc("bin-a");
+      const ops = docA.set("r-bin", {
+        type: "rect",
+        x: 150,
+        y: 250,
+        w: 120,
+        h: 90,
+        color: "#8ab6f9",
+        z: keyBetween(null, null),
+      });
+      const binPayload = encodeClientMsg({ t: "ops", ops, roomId: roomKey });
+      const jsonSize = Buffer.byteLength(
+        JSON.stringify({ t: "ops", ops, roomId: roomKey }),
+        "utf8"
+      );
+      expect(binPayload.byteLength).toBeLessThan(jsonSize * 0.55);
+
+      wsA.send(binPayload);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const opsMsg = receivedB.find((m) => m.t === "ops");
+      expect(opsMsg?.t).toBe("ops");
+      expect(bytesB).toBeGreaterThan(0);
+
+      wsA.close();
+      wsB.close();
     } finally {
       await server.close();
     }
