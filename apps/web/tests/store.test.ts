@@ -164,12 +164,81 @@ describe("BoardStore Observer, Coalescing, Offline Outbox & Z-order", () => {
     sock2.open();
 
     expect(store.status).toBe("online");
-    expect(store.pendingCount).toBe(0);
     expect(sock2.sent.map((m) => m.t)).toEqual(["hello", "ops"]);
-    if (sock2.sent[1]?.t === "ops") {
-      expect(sock2.sent[1].ops.some((o) => o.id === shapeId && o.value === "Offline draft")).toBe(
-        true
-      );
+    const opsSent = sock2.sent[1];
+    if (opsSent?.t === "ops") {
+      expect(
+        opsSent.ops.some((o) => o.id === shapeId && o.value === "Offline draft")
+      ).toBe(true);
+      expect(opsSent.batchId).toBeTruthy();
+      // Pending remains non-zero until server ACKs durable persistence
+      expect(store.pendingCount).toBeGreaterThan(0);
+      sock2.receive({ t: "ack", batchId: opsSent.batchId!, seq: 7 });
+      expect(store.pendingCount).toBe(0);
+      expect(store.conn.lastServerSeq).toBe(7);
+    }
+
+    store.destroy();
+  });
+
+  it("compacts redundant offline drags in outbox and requeues un-ACKed batches on drop", () => {
+    const sockets: MockSocket[] = [];
+    const storage = new MemoryStorage();
+    const store = new BoardStore("room-compact", "ws://localhost:8080", "", {
+      user: { id: "u1", name: "Swift Panda", color: "#8ab6f9" },
+      storage,
+      socketFactory: () => {
+        const s = new MockSocket();
+        sockets.push(s);
+        return s;
+      },
+    });
+
+    sockets[0]!.open();
+    sockets[0]!.receive({ t: "snapshot", doc: {}, users: [], seq: 10 });
+    expect(store.conn.lastServerSeq).toBe(10);
+
+    const id = store.createShape({
+      type: "rect",
+      x: 0,
+      y: 0,
+      w: 100,
+      h: 80,
+      color: "#8ab6f9",
+    });
+
+    // Drop before ACK arrives -> in-flight create batch requeues into pending
+    sockets[0]!.close();
+    expect(store.pendingCount).toBe(7);
+
+    // Go paused and drag 200 times offline -> LWW-compacted to 7 fields total (x & y overwritten in-place!)
+    store.toggleOffline();
+    for (let i = 1; i <= 200; i++) {
+      store.applyLocal(id, { x: i, y: i * 2 });
+    }
+    expect(store.pendingCount).toBe(7);
+
+    // Reconnect sends hello with lastSeq=10 and flushed compacted 7 ops
+    store.toggleOffline();
+    const sockReconnect = sockets[1]!;
+    sockReconnect.open();
+    const helloMsg = sockReconnect.sent[0];
+    expect(helloMsg?.t).toBe("hello");
+    if (helloMsg?.t === "hello") {
+      expect(helloMsg.lastSeq).toBe(10);
+    }
+    const flushed = sockReconnect.sent[1];
+    expect(flushed?.t).toBe("ops");
+    if (flushed?.t === "ops") {
+      expect(flushed.ops).toHaveLength(7);
+      sockReconnect.receive({
+        t: "delta_sync",
+        baseSeq: 10,
+        seq: 17,
+        ops: [],
+        users: [],
+      });
+      expect(store.conn.lastServerSeq).toBe(17);
     }
 
     store.destroy();

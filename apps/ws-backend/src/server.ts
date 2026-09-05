@@ -1,7 +1,10 @@
 import type { AddressInfo } from "node:net";
 import jwt from "jsonwebtoken";
 import { WebSocket, WebSocketServer } from "ws";
-import { JWT_SECRET } from "@repo/backend-common/config";
+import {
+  JWT_SECRET,
+  SNAPSHOT_INTERVAL_OPS,
+} from "@repo/backend-common/config";
 import {
   WhiteboardDoc,
   decodeClientMsg,
@@ -9,19 +12,27 @@ import {
   isBinaryFrame,
 } from "@repo/crdt";
 import type { ClientMsg, CursorPos, Op, ServerMsg, UserInfo } from "@repo/crdt";
-import { InMemoryBoardStorage, type BoardStorage } from "./storage";
+import {
+  InMemoryBoardStorage,
+  type BoardStorage,
+  type SequencedOp,
+} from "./storage";
 
 export interface WsServerOptions {
   port?: number;
   storage?: BoardStorage;
   jwtSecret?: string;
-  persistDebounceMs?: number;
+  snapshotIntervalOps?: number;
+  walRetentionOps?: number;
+  walGroupCommitMs?: number;
 }
 
 export interface WhiteboardWsServer {
   wss: WebSocketServer;
   getPort(): number;
   getRoomDoc(roomId: string): WhiteboardDoc | undefined;
+  getRoomSeq(roomId: string): number;
+  checkpointRoom(roomId: string): Promise<void>;
   flushAll(): Promise<void>;
   close(): Promise<void>;
 }
@@ -33,6 +44,24 @@ interface ClientSession {
   tokenUserId: string | null;
   prefersBinary: boolean;
   queue: Promise<void>;
+}
+
+interface PendingAck {
+  ws: WebSocket;
+  batchId: string;
+  seq: number;
+}
+
+interface RoomRuntime {
+  doc: WhiteboardDoc;
+  latestSeq: number;
+  snapshotSeq: number;
+  opsSinceSnapshot: number;
+  pendingWal: SequencedOp[];
+  pendingAcks: PendingAck[];
+  walFlushTimer: ReturnType<typeof setTimeout> | null;
+  checkpointInFlight: boolean;
+  persistQueue: Promise<void>;
 }
 
 function verifyToken(token: string, jwtSecret: string): string | null {
@@ -66,69 +95,146 @@ export function createWhiteboardWsServer(
   const port = options.port ?? 8080;
   const storage = options.storage ?? new InMemoryBoardStorage();
   const jwtSecret = options.jwtSecret ?? JWT_SECRET;
-  const persistDebounceMs = options.persistDebounceMs ?? 500;
+  const snapshotIntervalOps =
+    options.snapshotIntervalOps ?? SNAPSHOT_INTERVAL_OPS;
+  const walRetentionOps = options.walRetentionOps ?? 500;
+  const walGroupCommitMs = options.walGroupCommitMs ?? 5;
 
   const wss = new WebSocketServer({ port });
 
   const sessions = new Map<WebSocket, ClientSession>();
-  const roomDocs = new Map<string, WhiteboardDoc>();
-  const loadingDocs = new Map<string, Promise<WhiteboardDoc>>();
+  const rooms = new Map<string, RoomRuntime>();
+  const loadingRooms = new Map<string, Promise<RoomRuntime>>();
   const roomUsers = new Map<string, Map<WebSocket, UserInfo>>();
-  const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const dirtyRooms = new Set<string>();
 
-  async function getOrCreateRoomDoc(roomId: string): Promise<WhiteboardDoc> {
-    const existing = roomDocs.get(roomId);
+  async function getOrCreateRoom(roomId: string): Promise<RoomRuntime> {
+    const existing = rooms.get(roomId);
     if (existing) return existing;
 
-    const inflight = loadingDocs.get(roomId);
+    const inflight = loadingRooms.get(roomId);
     if (inflight) return inflight;
 
     const loader = (async () => {
       const doc = new WhiteboardDoc(`server-${roomId}`);
+      let latestSeq = 0;
+      let snapshotSeq = 0;
       try {
-        const snapshot = await storage.loadSnapshot(roomId);
-        if (snapshot) {
-          doc.merge(snapshot);
+        const state = await storage.loadRoomState(roomId);
+        if (state.snapshot) {
+          doc.merge(state.snapshot);
         }
+        if (state.tailOps.length > 0) {
+          doc.applyAll(
+            state.tailOps.map((e) => e.op),
+            "merge"
+          );
+        }
+        snapshotSeq = state.snapshotSeq;
+        latestSeq = state.latestSeq;
       } catch (err) {
-        console.error(`[ws] Failed to load snapshot for room ${roomId}:`, err);
+        console.error(`[ws] Failed to load room ${roomId} WAL state:`, err);
       }
-      roomDocs.set(roomId, doc);
-      loadingDocs.delete(roomId);
-      return doc;
+
+      const runtime: RoomRuntime = {
+        doc,
+        latestSeq,
+        snapshotSeq,
+        opsSinceSnapshot: Math.max(0, latestSeq - snapshotSeq),
+        pendingWal: [],
+        pendingAcks: [],
+        walFlushTimer: null,
+        checkpointInFlight: false,
+        persistQueue: Promise.resolve(),
+      };
+      rooms.set(roomId, runtime);
+      loadingRooms.delete(roomId);
+      return runtime;
     })();
 
-    loadingDocs.set(roomId, loader);
+    loadingRooms.set(roomId, loader);
     return loader;
   }
 
-  async function flushRoom(roomId: string): Promise<void> {
-    const timer = persistTimers.get(roomId);
-    if (timer) {
-      clearTimeout(timer);
-      persistTimers.delete(roomId);
+  function enqueuePersist(roomId: string, fn: () => Promise<void>): Promise<void> {
+    const runtime = rooms.get(roomId);
+    if (!runtime) return Promise.resolve();
+    runtime.persistQueue = runtime.persistQueue
+      .then(fn)
+      .catch((err) => {
+        console.error(`[ws] WAL persistence error in room ${roomId}:`, err);
+      });
+    return runtime.persistQueue;
+  }
+
+  async function drainWal(roomId: string): Promise<void> {
+    const runtime = rooms.get(roomId);
+    if (!runtime) return;
+    if (runtime.walFlushTimer !== null) {
+      clearTimeout(runtime.walFlushTimer);
+      runtime.walFlushTimer = null;
     }
-    if (!dirtyRooms.has(roomId)) return;
-    const doc = roomDocs.get(roomId);
-    if (!doc) return;
-    dirtyRooms.delete(roomId);
-    try {
-      await storage.saveSnapshot(roomId, doc.serialize());
-    } catch (err) {
-      dirtyRooms.add(roomId);
-      console.error(`[ws] Failed to persist room ${roomId}:`, err);
+    if (runtime.pendingWal.length === 0 && runtime.pendingAcks.length === 0) {
+      return;
+    }
+
+    const batch = runtime.pendingWal.splice(0);
+    const acks = runtime.pendingAcks.splice(0);
+    await enqueuePersist(roomId, async () => {
+      if (batch.length > 0) {
+        await storage.appendOps(roomId, batch);
+      }
+      for (const item of acks) {
+        send(item.ws, {
+          t: "ack",
+          batchId: item.batchId,
+          seq: item.seq,
+          roomId,
+        });
+      }
+    });
+
+    if (
+      runtime.opsSinceSnapshot >= snapshotIntervalOps &&
+      !runtime.checkpointInFlight
+    ) {
+      void checkpointRoom(roomId);
     }
   }
 
-  function scheduleRoomPersist(roomId: string) {
-    dirtyRooms.add(roomId);
-    if (persistTimers.has(roomId)) return;
-    const timer = setTimeout(() => {
-      persistTimers.delete(roomId);
-      void flushRoom(roomId);
-    }, persistDebounceMs);
-    persistTimers.set(roomId, timer);
+  function scheduleWalFlush(roomId: string): void {
+    const runtime = rooms.get(roomId);
+    if (!runtime || runtime.walFlushTimer !== null) return;
+    runtime.walFlushTimer = setTimeout(() => {
+      runtime.walFlushTimer = null;
+      void drainWal(roomId);
+    }, walGroupCommitMs);
+  }
+
+  async function checkpointRoom(roomId: string): Promise<void> {
+    const runtime = rooms.get(roomId);
+    if (!runtime || runtime.checkpointInFlight) return;
+    runtime.checkpointInFlight = true;
+    try {
+      await drainWal(roomId);
+      if (runtime.opsSinceSnapshot === 0) return;
+      const seqToCheckpoint = runtime.latestSeq;
+      const snapshot = runtime.doc.serialize();
+      await enqueuePersist(roomId, async () => {
+        await storage.saveCheckpoint(
+          roomId,
+          seqToCheckpoint,
+          snapshot,
+          walRetentionOps
+        );
+        runtime.snapshotSeq = Math.max(runtime.snapshotSeq, seqToCheckpoint);
+        runtime.opsSinceSnapshot = Math.max(
+          0,
+          runtime.latestSeq - runtime.snapshotSeq
+        );
+      });
+    } finally {
+      runtime.checkpointInFlight = false;
+    }
   }
 
   function send(ws: WebSocket, msg: ServerMsg) {
@@ -182,7 +288,7 @@ export function createWhiteboardWsServer(
 
     if (usersInRoom.size === 0) {
       roomUsers.delete(roomId);
-      void flushRoom(roomId);
+      void checkpointRoom(roomId);
     }
   }
 
@@ -243,10 +349,15 @@ export function createWhiteboardWsServer(
 
         if (t === "hello" || t === "join_room") {
           const helloMsg = msg?.t === "hello" ? msg : null;
-          const roomId = String(helloMsg?.roomId ?? legacyRaw?.roomId ?? "default");
+          const roomId = String(
+            helloMsg?.roomId ?? legacyRaw?.roomId ?? "default"
+          );
           const rawUser =
             helloMsg?.user ?? (legacyRaw?.user as Partial<UserInfo> | undefined);
           if (helloMsg?.binary) session.prefersBinary = true;
+          const lastSeq = Number(
+            helloMsg?.lastSeq ?? legacyRaw?.lastSeq ?? 0
+          );
 
           const user: UserInfo = {
             id:
@@ -271,19 +382,53 @@ export function createWhiteboardWsServer(
           }
           usersInRoom.set(ws, user);
 
-          const doc = await getOrCreateRoomDoc(roomId);
+          const runtime = await getOrCreateRoom(roomId);
+          await drainWal(roomId);
+          await runtime.persistQueue;
           if (ws.readyState !== WebSocket.OPEN) return;
 
           const otherUsers = [...usersInRoom.values()].filter(
             (u) => u.id !== user.id
           );
 
-          send(ws, {
-            t: "snapshot",
-            doc: doc.serialize(),
-            users: otherUsers,
-            roomId,
-          });
+          // Sequence-based delta catch-up: eliminate full snapshot resyncs on reconnect
+          let sentDelta = false;
+          if (lastSeq > 0 && lastSeq <= runtime.latestSeq) {
+            if (lastSeq === runtime.latestSeq) {
+              send(ws, {
+                t: "delta_sync",
+                baseSeq: lastSeq,
+                seq: runtime.latestSeq,
+                ops: [],
+                users: otherUsers,
+                roomId,
+              });
+              sentDelta = true;
+            } else {
+              const delta = await storage.loadOpsSince(roomId, lastSeq);
+              if (delta.complete && ws.readyState === WebSocket.OPEN) {
+                send(ws, {
+                  t: "delta_sync",
+                  baseSeq: lastSeq,
+                  seq: runtime.latestSeq,
+                  ops: delta.ops.map((e) => e.op),
+                  users: otherUsers,
+                  roomId,
+                });
+                sentDelta = true;
+              }
+            }
+          }
+
+          if (!sentDelta && ws.readyState === WebSocket.OPEN) {
+            send(ws, {
+              t: "snapshot",
+              doc: runtime.doc.serialize(),
+              users: otherUsers,
+              roomId,
+              seq: runtime.latestSeq,
+            });
+          }
 
           broadcastToRoom(roomId, ws, {
             t: "presence",
@@ -297,37 +442,76 @@ export function createWhiteboardWsServer(
         if (t === "ops") {
           const opsMsg = msg?.t === "ops" ? msg : null;
           const roomId = String(
-            opsMsg?.roomId ?? legacyRaw?.roomId ?? [...session.rooms][0] ?? "default"
+            opsMsg?.roomId ??
+              legacyRaw?.roomId ??
+              [...session.rooms][0] ??
+              "default"
           );
+          const batchId =
+            opsMsg?.batchId ??
+            (typeof legacyRaw?.batchId === "string"
+              ? legacyRaw.batchId
+              : undefined);
           const rawOps = opsMsg ? opsMsg.ops : legacyRaw?.ops;
           if (!Array.isArray(rawOps) || rawOps.length === 0) return;
 
           const ops = rawOps.filter(isValidOp);
           if (ops.length === 0) return;
 
-          const doc = await getOrCreateRoomDoc(roomId);
-          doc.applyAll(ops, "remote");
+          const runtime = await getOrCreateRoom(roomId);
+          const appliedOps = runtime.doc.applyAllResult(ops, "remote");
 
+          if (appliedOps.length === 0) {
+            if (batchId) {
+              runtime.pendingAcks.push({
+                ws,
+                batchId,
+                seq: runtime.latestSeq,
+              });
+              scheduleWalFlush(roomId);
+            }
+            return;
+          }
+
+          const sequenced: SequencedOp[] = appliedOps.map((op) => ({
+            seq: ++runtime.latestSeq,
+            op,
+          }));
+          const endSeq = runtime.latestSeq;
+          runtime.opsSinceSnapshot += appliedOps.length;
+
+          // Broadcast immediately to peers for low-latency collaboration
           broadcastToRoom(roomId, ws, {
             t: "ops",
-            ops,
+            ops: appliedOps,
             roomId,
+            seq: endSeq,
           });
 
-          scheduleRoomPersist(roomId);
+          // Group-commit ops to PostgreSQL WAL and emit ACK after durable write
+          runtime.pendingWal.push(...sequenced);
+          if (batchId) {
+            runtime.pendingAcks.push({ ws, batchId, seq: endSeq });
+          }
+          scheduleWalFlush(roomId);
           return;
         }
 
         if (t === "presence") {
           const pMsg = msg?.t === "presence" ? msg : null;
           const roomId = String(
-            pMsg?.roomId ?? legacyRaw?.roomId ?? [...session.rooms][0] ?? "default"
+            pMsg?.roomId ??
+              legacyRaw?.roomId ??
+              [...session.rooms][0] ??
+              "default"
           );
           if (session.user) {
             broadcastToRoom(roomId, ws, {
               t: "presence",
               user: session.user,
-              cursor: pMsg ? pMsg.cursor : ((legacyRaw?.cursor as CursorPos | null) ?? null),
+              cursor: pMsg
+                ? pMsg.cursor
+                : ((legacyRaw?.cursor as CursorPos | null) ?? null),
               roomId,
             });
           }
@@ -354,15 +538,11 @@ export function createWhiteboardWsServer(
   });
 
   async function flushAll(): Promise<void> {
-    const rooms = [...new Set([...dirtyRooms, ...persistTimers.keys()])];
-    await Promise.all(rooms.map((r) => flushRoom(r)));
+    const roomIds = [...rooms.keys()];
+    await Promise.all(roomIds.map((r) => checkpointRoom(r)));
   }
 
   async function close(): Promise<void> {
-    for (const timer of persistTimers.values()) {
-      clearTimeout(timer);
-    }
-    persistTimers.clear();
     await flushAll();
     for (const client of wss.clients) {
       client.close();
@@ -381,7 +561,9 @@ export function createWhiteboardWsServer(
   return {
     wss,
     getPort,
-    getRoomDoc: (roomId: string) => roomDocs.get(roomId),
+    getRoomDoc: (roomId: string) => rooms.get(roomId)?.doc,
+    getRoomSeq: (roomId: string) => rooms.get(roomId)?.latestSeq ?? 0,
+    checkpointRoom,
     flushAll,
     close,
   };

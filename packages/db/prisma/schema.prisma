@@ -27,7 +27,23 @@ model Room {
 }
 
 model BoardSnapshot {
-  roomKey   String   @id
-  data      Json
-  updatedAt DateTime @updatedAt
+  roomKey    String   @id
+  data       Json
+  versionSeq Int      @default(0)
+  updatedAt  DateTime @updatedAt
+}
+
+model BoardOp {
+  id             BigInt   @id @default(autoincrement())
+  roomKey        String
+  seq            Int
+  shapeId        String
+  field          String
+  value          Json
+  lamportCounter Int
+  siteId         String
+  createdAt      DateTime @default(now())
+
+  @@unique([roomKey, seq])
+  @@index([roomKey, seq])
 }

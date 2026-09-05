@@ -61,8 +61,8 @@ export class WhiteboardDoc {
     return true;
   }
 
-  /** Apply a batch of ops and emit a single consolidated observer notification. */
-  applyAll(ops: Op[], source: DocMutationSource = 'remote'): boolean {
+  /** Apply a batch of ops, emit one notification, and return ops that won LWW. */
+  applyAllResult(ops: Op[], source: DocMutationSource = 'remote'): Op[] {
     const changedIds = new Set<string>();
     const appliedOps: Op[] = [];
     for (const op of ops) {
@@ -73,9 +73,13 @@ export class WhiteboardDoc {
     }
     if (appliedOps.length > 0) {
       this.changes.notify({ source, changedIds, appliedOps });
-      return true;
     }
-    return false;
+    return appliedOps;
+  }
+
+  /** Apply a batch of ops and emit a single consolidated observer notification. */
+  applyAll(ops: Op[], source: DocMutationSource = 'remote'): boolean {
+    return this.applyAllResult(ops, source).length > 0;
   }
 
   /** Stamp and apply local field writes; returns the ops to broadcast. */

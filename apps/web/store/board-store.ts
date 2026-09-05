@@ -150,6 +150,7 @@ export class BoardStore {
 
     const keyDoc = `pandadraw.doc.${roomId}`;
     const keyPending = `pandadraw.pending.${roomId}`;
+    const keySeq = `pandadraw.seq.${roomId}`;
 
     if (this.storage) {
       try {
@@ -161,11 +162,18 @@ export class BoardStore {
     }
 
     let pending: Op[] = [];
+    let lastSeq = 0;
     if (this.storage) {
       try {
         pending = JSON.parse(this.storage.getItem(keyPending) ?? "[]") as Op[];
       } catch {
         pending = [];
+      }
+      try {
+        const rawSeq = Number(this.storage.getItem(keySeq) ?? "0");
+        if (Number.isFinite(rawSeq) && rawSeq > 0) lastSeq = rawSeq;
+      } catch {
+        lastSeq = 0;
       }
     }
 
@@ -175,8 +183,14 @@ export class BoardStore {
       this.user,
       token,
       pending,
-      options.socketFactory
+      options.socketFactory,
+      lastSeq
     );
+    this.conn.onAck = () => {
+      this.persistPending();
+      this.persistSeq();
+      this.notify();
+    };
     this.conn.onStatus = (s) => {
       this.status = s;
       this.persistPending();
@@ -191,11 +205,26 @@ export class BoardStore {
               this.peers.set(u.id, { ...u, cursor: null });
             }
           }
+          this.persistSeq();
+          this.scheduleSave();
+          this.notify();
+          break;
+        case "delta_sync":
+          this.doc.applyAll(msg.ops, "remote");
+          for (const u of msg.users) {
+            if (u.id !== this.user.id && !this.peers.has(u.id)) {
+              this.peers.set(u.id, { ...u, cursor: null });
+            }
+          }
+          this.persistSeq();
           this.scheduleSave();
           this.notify();
           break;
         case "ops":
           this.doc.applyAll(msg.ops, "remote");
+          this.persistSeq();
+          break;
+        case "ack":
           break;
         case "presence":
           if (msg.user.id !== this.user.id) {
@@ -428,6 +457,18 @@ export class BoardStore {
       this.storage.setItem(
         `pandadraw.pending.${this.roomId}`,
         JSON.stringify(this.conn.pending)
+      );
+    } catch {
+      // Storage unavailable
+    }
+  }
+
+  private persistSeq(): void {
+    if (!this.storage) return;
+    try {
+      this.storage.setItem(
+        `pandadraw.seq.${this.roomId}`,
+        String(this.conn.lastServerSeq)
       );
     } catch {
       // Storage unavailable

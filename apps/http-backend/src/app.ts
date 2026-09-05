@@ -202,20 +202,36 @@ export function createHttpApp(deps: HttpAppDeps = {}): Express {
 
   app.get("/boards/:roomKey", async (req, res) => {
     const roomKey = req.params.roomKey;
-    const snap = await prisma.boardSnapshot.findUnique({
-      where: { roomKey },
-    });
+    const [snap, walOpCount, maxOp] = await Promise.all([
+      prisma.boardSnapshot.findUnique({ where: { roomKey } }),
+      prisma.boardOp.count({ where: { roomKey } }),
+      prisma.boardOp.findFirst({
+        where: { roomKey },
+        orderBy: { seq: "desc" },
+        select: { seq: true },
+      }),
+    ]);
 
-    if (!snap) {
-      res.json({ roomKey, exists: false, doc: {}, shapeCount: 0 });
+    if (!snap && walOpCount === 0) {
+      res.json({
+        roomKey,
+        exists: false,
+        versionSeq: 0,
+        walOpCount: 0,
+        doc: {},
+        shapeCount: 0,
+      });
       return;
     }
 
-    const doc = (snap.data ?? {}) as Record<string, unknown>;
+    const doc = ((snap?.data ?? {}) as Record<string, unknown>);
     res.json({
       roomKey,
       exists: true,
-      updatedAt: snap.updatedAt,
+      versionSeq: Math.max(snap?.versionSeq ?? 0, maxOp?.seq ?? 0),
+      snapshotSeq: snap?.versionSeq ?? 0,
+      walOpCount,
+      updatedAt: snap?.updatedAt ?? null,
       shapeCount: Object.keys(doc).length,
       doc,
     });

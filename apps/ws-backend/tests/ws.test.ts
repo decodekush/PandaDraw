@@ -115,6 +115,9 @@ describe("ws-backend integration & Postgres persistence", () => {
 
   afterAll(async () => {
     if (createdRooms.length > 0) {
+      await testPrisma.boardOp.deleteMany({
+        where: { roomKey: { in: createdRooms } },
+      });
       await testPrisma.boardSnapshot.deleteMany({
         where: { roomKey: { in: createdRooms } },
       });
@@ -159,7 +162,6 @@ describe("ws-backend integration & Postgres persistence", () => {
     const server = createWhiteboardWsServer({
       port: 0,
       storage: new PostgresBoardStorage(testPrisma),
-      persistDebounceMs: 50,
     });
 
     try {
@@ -258,7 +260,6 @@ describe("ws-backend integration & Postgres persistence", () => {
     const server1: WhiteboardWsServer = createWhiteboardWsServer({
       port: 0,
       storage: new PostgresBoardStorage(testPrisma),
-      persistDebounceMs: 40,
     });
     const c1 = await connectClient(server1.getPort());
     c1.send({
@@ -318,7 +319,6 @@ describe("ws-backend integration & Postgres persistence", () => {
     const server = createWhiteboardWsServer({
       port: 0,
       storage: new PostgresBoardStorage(testPrisma),
-      persistDebounceMs: 25,
     });
 
     try {
@@ -344,7 +344,12 @@ describe("ws-backend integration & Postgres persistence", () => {
           color: "#8ab6f9",
           z: lastZ,
         });
-        totalSentBytes += writer.send({ t: "ops", ops, roomId: roomKey });
+        totalSentBytes += writer.send({
+          t: "ops",
+          ops,
+          roomId: roomKey,
+          batchId: `probe-${i}`,
+        });
       }
       // Single-field move op JSON byte count
       const moveBytes = Buffer.byteLength(
@@ -356,7 +361,9 @@ describe("ws-backend integration & Postgres persistence", () => {
         "utf8"
       );
 
-      await new Promise((r) => setTimeout(r, 80));
+      await writer.waitFor(
+        (m) => m.t === "ack" && m.batchId === "probe-199"
+      );
 
       // Simulate reconnect after transient drop: current architecture ALWAYS resends full JSON snapshot
       const reconnecting = await connectClient(server.getPort());
@@ -460,6 +467,244 @@ describe("ws-backend integration & Postgres persistence", () => {
       wsB.close();
     } finally {
       await server.close();
+    }
+  });
+
+  it("eliminates full resyncs via binary delta_sync and ACKs persisted op batches", async () => {
+    const roomKey = `delta-sync-room-${runId}`;
+    createdRooms.push(roomKey);
+
+    const server = createWhiteboardWsServer({
+      port: 0,
+      storage: new PostgresBoardStorage(testPrisma),
+      snapshotIntervalOps: 500,
+    });
+
+    try {
+      const port = server.getPort();
+      const connectBinary = async () => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        ws.binaryType = "arraybuffer";
+        const msgs: ServerMsg[] = [];
+        let lastFrameBytes = 0;
+        const waiters: Array<{
+          pred: (m: ServerMsg) => boolean;
+          resolve: (m: ServerMsg) => void;
+        }> = [];
+        ws.on("message", (raw) => {
+          const bytes = new Uint8Array(raw as ArrayBuffer);
+          lastFrameBytes = bytes.byteLength;
+          const decoded = decodeServerMsg(bytes);
+          msgs.push(decoded);
+          for (let i = waiters.length - 1; i >= 0; i--) {
+            if (waiters[i]!.pred(decoded)) {
+              const w = waiters.splice(i, 1)[0]!;
+              w.resolve(decoded);
+            }
+          }
+        });
+        await new Promise<void>((r) => ws.once("open", () => r()));
+        return {
+          ws,
+          msgs,
+          getLastBytes: () => lastFrameBytes,
+          waitFor: (pred: (m: ServerMsg) => boolean) => {
+            const hit = msgs.find(pred);
+            if (hit) return Promise.resolve(hit);
+            return new Promise<ServerMsg>((resolve) => {
+              waiters.push({ pred, resolve });
+            });
+          },
+        };
+      };
+
+      const peerA = await connectBinary();
+      peerA.ws.send(
+        encodeClientMsg({
+          t: "hello",
+          user: { id: "da", name: "Delta A", color: "#8ab6f9" },
+          roomId: roomKey,
+          binary: true,
+        })
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      const docA = new WhiteboardDoc("da");
+      let lastZ: string | null = null;
+      for (let i = 0; i < 150; i++) {
+        lastZ = keyBetween(lastZ, null);
+        const ops = docA.set(`shape-${i}`, {
+          type: "rect",
+          x: i * 10,
+          y: i * 5,
+          w: 80,
+          h: 60,
+          color: "#8ab6f9",
+          z: lastZ,
+        });
+        peerA.ws.send(
+          encodeClientMsg({
+            t: "ops",
+            ops,
+            roomId: roomKey,
+            batchId: `init-${i}`,
+          })
+        );
+      }
+
+      // Wait deterministically until final batch is durably ACKed
+      await peerA.waitFor(
+        (m) => m.t === "ack" && m.batchId === "init-149"
+      );
+      const seqAfterInit = server.getRoomSeq(roomKey);
+      expect(seqAfterInit).toBe(150 * 7);
+
+      // Peer B joins cold -> receives initial snapshot with seq
+      const peerB = await connectBinary();
+      peerB.ws.send(
+        encodeClientMsg({
+          t: "hello",
+          user: { id: "db", name: "Delta B", color: "#34d399" },
+          roomId: roomKey,
+          lastSeq: 0,
+          binary: true,
+        })
+      );
+      const bSnap = await peerB.waitFor((m) => m.t === "snapshot");
+      expect(bSnap.t).toBe("snapshot");
+      const bSeqBeforeDrop = bSnap.t === "snapshot" ? (bSnap.seq ?? 0) : 0;
+      const fullSnapBytes = peerB.getLastBytes();
+      expect(bSeqBeforeDrop).toBe(seqAfterInit);
+
+      // Peer B disconnects while Peer A makes 1 single move op (1 op missed!)
+      peerB.ws.close();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const moveOp = docA.set("shape-0", { x: 777 });
+      peerA.ws.send(
+        encodeClientMsg({
+          t: "ops",
+          ops: moveOp,
+          roomId: roomKey,
+          batchId: "move-1",
+        })
+      );
+      await peerA.waitFor((m) => m.t === "ack" && m.batchId === "move-1");
+
+      // Peer B reconnects with lastSeq = bSeqBeforeDrop -> receives tiny binary delta_sync, NOT snapshot!
+      const peerB2 = await connectBinary();
+      peerB2.ws.send(
+        encodeClientMsg({
+          t: "hello",
+          user: { id: "db", name: "Delta B", color: "#34d399" },
+          roomId: roomKey,
+          lastSeq: bSeqBeforeDrop,
+          binary: true,
+        })
+      );
+      const deltaMsg = await peerB2.waitFor((m) => m.t === "delta_sync");
+      expect(deltaMsg).toBeDefined();
+      expect(peerB2.msgs.some((m) => m.t === "snapshot")).toBe(false);
+      if (deltaMsg && deltaMsg.t === "delta_sync") {
+        expect(deltaMsg.ops).toHaveLength(1);
+        expect(deltaMsg.ops[0]?.value).toBe(777);
+      }
+      // Binary delta sync is >98% smaller than the full snapshot
+      expect(peerB2.getLastBytes()).toBeLessThan(fullSnapBytes * 0.02);
+
+      peerA.ws.close();
+      peerB2.ws.close();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("recovers uncheckpointed operations from PostgreSQL BoardOp WAL tail after sudden server loss", async () => {
+    const roomKey = `wal-crash-room-${runId}`;
+    createdRooms.push(roomKey);
+
+    // Server 1 uses high snapshotIntervalOps so BoardSnapshot is NOT yet created
+    const server1 = createWhiteboardWsServer({
+      port: 0,
+      storage: new PostgresBoardStorage(testPrisma),
+      snapshotIntervalOps: 10_000,
+    });
+
+    const port1 = server1.getPort();
+    const ws1 = new WebSocket(`ws://127.0.0.1:${port1}`);
+    ws1.binaryType = "arraybuffer";
+    const msgs1: ServerMsg[] = [];
+    ws1.on("message", (raw) =>
+      msgs1.push(decodeServerMsg(new Uint8Array(raw as ArrayBuffer)))
+    );
+    await new Promise<void>((r) => ws1.once("open", () => r()));
+
+    ws1.send(
+      encodeClientMsg({
+        t: "hello",
+        user: { id: "wal-u", name: "WAL User", color: "#8ab6f9" },
+        roomId: roomKey,
+        binary: true,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    const doc = new WhiteboardDoc("wal-u");
+    const ops = doc.set("crash-note", {
+      type: "note",
+      x: 10,
+      y: 20,
+      w: 160,
+      h: 100,
+      color: "#facc15",
+      text: "Persisted in BoardOp WAL before checkpoint",
+      z: keyBetween(null, null),
+    });
+    ws1.send(
+      encodeClientMsg({
+        t: "ops",
+        ops,
+        roomId: roomKey,
+        batchId: "wal-batch-1",
+      })
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(msgs1.some((m) => m.t === "ack")).toBe(true);
+
+    // Simulate ungraceful crash: terminate sockets WITHOUT calling server1.close() / flushAll()!
+    ws1.terminate();
+    await new Promise<void>((r) => server1.wss.close(() => r()));
+
+    // Verify BoardSnapshot does not exist yet, only BoardOp WAL rows
+    const snapBefore = await testPrisma.boardSnapshot.findUnique({
+      where: { roomKey },
+    });
+    expect(snapBefore).toBeNull();
+
+    // Server 2 boots cold against PostgreSQL -> replays WAL tail cleanly
+    const server2 = createWhiteboardWsServer({
+      port: 0,
+      storage: new PostgresBoardStorage(testPrisma),
+    });
+    try {
+      const c2 = await connectClient(server2.getPort());
+      c2.send({
+        t: "hello",
+        user: { id: "reader", name: "Reader", color: "#34d399" },
+        roomId: roomKey,
+      });
+      const snap = await c2.waitFor((m) => m.t === "snapshot");
+      expect(snap.t).toBe("snapshot");
+      if (snap.t === "snapshot") {
+        const restored = new WhiteboardDoc("reader");
+        restored.merge(snap.doc);
+        expect(restored.getShape("crash-note")?.text).toBe(
+          "Persisted in BoardOp WAL before checkpoint"
+        );
+      }
+      await c2.close();
+    } finally {
+      await server2.close();
     }
   });
 });

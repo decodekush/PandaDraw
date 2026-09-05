@@ -1,4 +1,5 @@
 import {
+  compareTs,
   decodeServerMsg,
   encodeClientMsg,
   isBinaryFrame,
@@ -27,16 +28,36 @@ export type SocketFactory = (url: string) => SocketLike;
 const WS_OPEN = 1;
 
 /**
- * Persistent WebSocket client with binary wire framing, an offline outbox,
- * exponential backoff reconnect, and room-scoped multiplexing.
+ * LWW-aware outbox compaction: keeps only the highest-timestamp op per `(id, field)`.
+ */
+function mergeOpsIntoMap(map: Map<string, Op>, ops: readonly Op[]): void {
+  for (const op of ops) {
+    const key = `${op.id}::${op.field}`;
+    const existing = map.get(key);
+    if (!existing || compareTs(op.ts, existing.ts) > 0) {
+      map.set(key, op);
+    }
+  }
+}
+
+/**
+ * Persistent WebSocket client with:
+ * - Binary wire framing
+ * - LWW-compacted offline outbox (`pendingMap`)
+ * - In-flight batch ACK tracking & safe retry on drop
+ * - Server sequence (`lastServerSeq`) cursor for delta-only reconnect sync
  */
 export class Connection {
-  pending: Op[];
   paused = false;
   status: ConnStatus = "connecting";
+  lastServerSeq: number;
   onMessage: (msg: ServerMsg) => void = () => {};
   onStatus: (s: ConnStatus) => void = () => {};
+  onAck: (seq: number) => void = () => {};
 
+  private readonly pendingMap = new Map<string, Op>();
+  private readonly inFlight = new Map<string, Op[]>();
+  private batchCounter = 0;
   private ws: SocketLike | null = null;
   private retryDelay = 500;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -47,11 +68,22 @@ export class Connection {
     private readonly roomId: string,
     private readonly user: UserInfo,
     private readonly token: string = "",
-    pending: Op[] = [],
+    initialPending: Op[] = [],
     private readonly socketFactory: SocketFactory = (url) =>
-      new WebSocket(url) as unknown as SocketLike
+      new WebSocket(url) as unknown as SocketLike,
+    initialLastSeq = 0
   ) {
-    this.pending = pending;
+    mergeOpsIntoMap(this.pendingMap, initialPending);
+    this.lastServerSeq = initialLastSeq;
+  }
+
+  /** Un-ACKed + offline-queued ops (LWW-compacted). */
+  get pending(): Op[] {
+    const merged = new Map<string, Op>(this.pendingMap);
+    for (const batch of this.inFlight.values()) {
+      mergeOpsIntoMap(merged, batch);
+    }
+    return [...merged.values()];
   }
 
   connect(): void {
@@ -82,33 +114,44 @@ export class Connection {
           t: "hello",
           user: this.user,
           roomId: this.roomId,
+          lastSeq: this.lastServerSeq,
           binary: true,
         });
 
-        if (this.pending.length > 0) {
-          this.send({ t: "ops", ops: this.pending, roomId: this.roomId });
-          this.pending = [];
-        }
+        this.flushOutbox();
         this.setStatus("online");
       };
 
       ws.onmessage = (ev) => {
         try {
+          let parsed: ServerMsg;
           if (typeof ev.data === "string") {
-            this.onMessage(JSON.parse(ev.data) as ServerMsg);
-            return;
-          }
-          const bytes =
-            ev.data instanceof Uint8Array
-              ? ev.data
-              : new Uint8Array(ev.data as ArrayBuffer);
-          if (isBinaryFrame(bytes)) {
-            this.onMessage(decodeServerMsg(bytes));
+            parsed = JSON.parse(ev.data) as ServerMsg;
           } else {
-            this.onMessage(
-              JSON.parse(new TextDecoder().decode(bytes)) as ServerMsg
-            );
+            const bytes =
+              ev.data instanceof Uint8Array
+                ? ev.data
+                : new Uint8Array(ev.data as ArrayBuffer);
+            parsed = isBinaryFrame(bytes)
+              ? decodeServerMsg(bytes)
+              : (JSON.parse(new TextDecoder().decode(bytes)) as ServerMsg);
           }
+
+          if (parsed.t === "ack") {
+            this.inFlight.delete(parsed.batchId);
+            this.lastServerSeq = Math.max(this.lastServerSeq, parsed.seq);
+            this.onAck(this.lastServerSeq);
+          } else if (parsed.t === "snapshot") {
+            if (typeof parsed.seq === "number") {
+              this.lastServerSeq = parsed.seq;
+            }
+          } else if (parsed.t === "delta_sync") {
+            this.lastServerSeq = Math.max(this.lastServerSeq, parsed.seq);
+          } else if (parsed.t === "ops" && typeof parsed.seq === "number") {
+            this.lastServerSeq = Math.max(this.lastServerSeq, parsed.seq);
+          }
+
+          this.onMessage(parsed);
         } catch {
           // Ignore malformed frames
         }
@@ -116,6 +159,12 @@ export class Connection {
 
       ws.onclose = () => {
         this.ws = null;
+        // Requeue any un-ACKed in-flight batches into compacted outbox
+        for (const batch of this.inFlight.values()) {
+          mergeOpsIntoMap(this.pendingMap, batch);
+        }
+        this.inFlight.clear();
+
         if (this.isDestroyed) return;
 
         if (this.paused) {
@@ -138,12 +187,23 @@ export class Connection {
     }
   }
 
+  private flushOutbox(): void {
+    if (this.pendingMap.size === 0 || this.ws?.readyState !== WS_OPEN) return;
+    const ops = [...this.pendingMap.values()];
+    this.pendingMap.clear();
+    const batchId = `b-${++this.batchCounter}`;
+    this.inFlight.set(batchId, ops);
+    this.send({ t: "ops", ops, roomId: this.roomId, batchId });
+  }
+
   sendOps(ops: Op[]): void {
     if (ops.length === 0) return;
     if (!this.paused && this.ws?.readyState === WS_OPEN) {
-      this.send({ t: "ops", ops, roomId: this.roomId });
+      const batchId = `b-${++this.batchCounter}`;
+      this.inFlight.set(batchId, ops);
+      this.send({ t: "ops", ops, roomId: this.roomId, batchId });
     } else {
-      this.pending.push(...ops);
+      mergeOpsIntoMap(this.pendingMap, ops);
     }
   }
 
