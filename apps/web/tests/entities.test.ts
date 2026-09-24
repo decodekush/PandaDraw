@@ -6,6 +6,7 @@ import {
   NoteEntity,
   PenEntity,
   RectEntity,
+  SpatialIndex,
   createEntity,
   hitTestEntities,
 } from "../entities";
@@ -150,5 +151,35 @@ describe("polymorphic OOP CanvasEntity hierarchy", () => {
     const editingCtx = makeMockCtx();
     createEntity(note).draw(editingCtx, { editingId: note.id });
     expect(editingCtx.fillText).not.toHaveBeenCalled();
+  });
+
+  it("culls off-screen shapes and accelerates hit testing with SpatialIndex", () => {
+    const shapes: Shape[] = [];
+    for (let i = 0; i < 1000; i++) {
+      shapes.push({
+        id: `s-${i}`,
+        type: "rect",
+        x: (i % 50) * 300,
+        y: Math.floor(i / 50) * 300,
+        w: 100,
+        h: 80,
+        color: "#8ab6f9",
+        z: String(i).padStart(4, "1"),
+      });
+    }
+
+    const index = new SpatialIndex(256);
+    index.rebuild(shapes);
+    expect(index.indexedCount).toBe(1000);
+
+    // Query only the top-left 650x650 viewport -> should return at most 9 shapes, not 1000
+    const visible = index.queryViewport({ x: 0, y: 0, w: 650, h: 650 });
+    expect(visible.length).toBeGreaterThan(0);
+    expect(visible.length).toBeLessThan(15);
+
+    // Exact hit test matches overlapping topmost entity
+    const topHit = index.hitTest(320, 320);
+    expect(topHit?.id).toBe("s-51");
+    expect(index.hitTest(-999, -999)).toBeNull();
   });
 });

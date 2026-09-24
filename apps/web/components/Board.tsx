@@ -1,15 +1,29 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Shape } from "@repo/crdt";
 import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { simplifyPolyline, type Shape } from "@repo/crdt";
+import {
+  SpatialIndex,
   createEntity,
-  hitTestEntities,
   roundedRectPath,
+  type EntityBounds,
 } from "../entities";
 import type { BoardStore, Peer, Tool } from "../store/board-store";
 
+interface Viewport {
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+}
+
 type Drag =
+  | { mode: "pan"; lastX: number; lastY: number }
   | { mode: "move"; id: string; grabX: number; grabY: number }
   | { mode: "resize"; id: string }
   | { mode: "create"; id: string; startX: number; startY: number }
@@ -27,20 +41,77 @@ export function Board({ store }: { store: BoardStore }) {
   useSyncExternalStore(store.subscribe, store.getVersion, store.getVersion);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<Drag | null>(null);
+  const spatialRef = useRef(new SpatialIndex(256));
+  const lastIndexedShapesRef = useRef<readonly Shape[] | null>(null);
+  const viewportRef = useRef<Viewport>({ offsetX: 0, offsetY: 0, scale: 1 });
+  const [viewport, setViewport] = useState<Viewport>({
+    offsetX: 0,
+    offsetY: 0,
+    scale: 1,
+  });
+  const [spacePressed, setSpacePressed] = useState(false);
+  const spaceRef = useRef(false);
   const [editing, setEditing] = useState<string | null>(null);
+  const editingRef = useRef<string | null>(null);
+  editingRef.current = editing;
+
+  const rafIdRef = useRef<number | null>(null);
+  const dirtyRef = useRef(true);
   const [, bumpSize] = useState(0);
 
-  useEffect(() => {
-    const onResize = () => bumpSize((n) => n + 1);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+  const scheduleDraw = useCallback(() => {
+    dirtyRef.current = true;
+    if (rafIdRef.current !== null || typeof window === "undefined") return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      if (!dirtyRef.current) return;
+      dirtyRef.current = false;
+
+      const shapes = store.doc.getShapes();
+      if (lastIndexedShapesRef.current !== shapes) {
+        spatialRef.current.rebuild(shapes);
+        lastIndexedShapesRef.current = shapes;
+      }
+
+      draw(
+        canvasRef.current,
+        store,
+        spatialRef.current,
+        viewportRef.current,
+        editingRef.current
+      );
+    });
+  }, [store]);
+
+  const updateViewport = useCallback(
+    (next: Viewport) => {
+      viewportRef.current = next;
+      setViewport(next);
+      scheduleDraw();
+    },
+    [scheduleDraw]
+  );
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
+    const onResize = () => {
+      bumpSize((n) => n + 1);
+      scheduleDraw();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [scheduleDraw]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement).tagName;
       if (tag === "TEXTAREA" || tag === "INPUT") return;
 
+      if (e.code === "Space") {
+        e.preventDefault();
+        spaceRef.current = true;
+        setSpacePressed(true);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         store.undo();
@@ -58,30 +129,102 @@ export function Board({ store }: { store: BoardStore }) {
         store.sendBackward(store.selection);
         return;
       }
+      if (e.key === "0" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        updateViewport({ offsetX: 0, offsetY: 0, scale: 1 });
+        return;
+      }
       const tool = KEY_TOOLS[e.key.toLowerCase()];
       if (tool) store.setTool(tool);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [store]);
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        spaceRef.current = false;
+        setSpacePressed(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [store, updateViewport]);
 
   useEffect(() => {
-    draw(canvasRef.current, store, editing);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const vp = viewportRef.current;
+      const wx = (sx - vp.offsetX) / vp.scale;
+      const wy = (sy - vp.offsetY) / vp.scale;
+      const nextScale = Math.min(
+        4,
+        Math.max(0.2, vp.scale * Math.exp(-e.deltaY * 0.0015))
+      );
+      updateViewport({
+        scale: nextScale,
+        offsetX: sx - wx * nextScale,
+        offsetY: sy - wy * nextScale,
+      });
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [updateViewport]);
+
+  useEffect(() => {
+    scheduleDraw();
   });
 
-  const toLocal = (e: React.PointerEvent) => {
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+      }
+    };
+  }, []);
+
+  const toScreenLocal = (e: { clientX: number; clientY: number }) => {
     const rect = canvasRef.current!.getBoundingClientRect();
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
 
+  const toWorld = (sx: number, sy: number) => {
+    const vp = viewportRef.current;
+    return {
+      x: (sx - vp.offsetX) / vp.scale,
+      y: (sy - vp.offsetY) / vp.scale,
+    };
+  };
+
+  const ensureSpatialIndex = () => {
+    const shapes = store.doc.getShapes();
+    if (lastIndexedShapesRef.current !== shapes) {
+      spatialRef.current.rebuild(shapes);
+      lastIndexedShapesRef.current = shapes;
+    }
+    return spatialRef.current;
+  };
+
   const onPointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.button !== 1) return;
     try {
       (e.target as HTMLElement).setPointerCapture(e.pointerId);
     } catch {
       // Ignore synthetic events without active pointer capture
     }
-    const { x, y } = toLocal(e);
+
+    const screen = toScreenLocal(e);
+    if (e.button === 1 || spaceRef.current) {
+      dragRef.current = { mode: "pan", lastX: screen.x, lastY: screen.y };
+      return;
+    }
+
+    const { x, y } = toWorld(screen.x, screen.y);
     const tool = store.tool;
 
     if (tool === "select") {
@@ -90,14 +233,17 @@ export function Board({ store }: { store: BoardStore }) {
         : undefined;
       if (selShape) {
         const selEntity = createEntity(selShape);
-        if (selEntity.inResizeHandle(x, y)) {
+        if (
+          selEntity.inResizeHandle(x, y, 10 / viewportRef.current.scale)
+        ) {
           store.pushUndo(store.snapshotFields(selEntity.id, ["w", "h"]));
           dragRef.current = { mode: "resize", id: selEntity.id };
           return;
         }
       }
 
-      const hit = hitTestEntities(store.doc.getShapes(), x, y);
+      const index = ensureSpatialIndex();
+      const hit = index.hitTest(x, y);
       if (hit) {
         store.select(hit.id);
         store.pushUndo(store.snapshotFields(hit.id, ["x", "y"]));
@@ -151,10 +297,24 @@ export function Board({ store }: { store: BoardStore }) {
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
-    const { x, y } = toLocal(e);
+    const screen = toScreenLocal(e);
+    const { x, y } = toWorld(screen.x, screen.y);
     store.sendCursor({ x, y });
+
     const drag = dragRef.current;
     if (!drag) return;
+
+    if (drag.mode === "pan") {
+      const vp = viewportRef.current;
+      updateViewport({
+        ...vp,
+        offsetX: vp.offsetX + (screen.x - drag.lastX),
+        offsetY: vp.offsetY + (screen.y - drag.lastY),
+      });
+      drag.lastX = screen.x;
+      drag.lastY = screen.y;
+      return;
+    }
 
     if (drag.mode === "move") {
       const s = store.doc.getShape(drag.id);
@@ -183,19 +343,7 @@ export function Board({ store }: { store: BoardStore }) {
       );
     } else {
       drag.pts.push(x, y);
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (let i = 0; i < drag.pts.length; i += 2) {
-        const px = drag.pts[i]!;
-        const py = drag.pts[i + 1]!;
-        minX = Math.min(minX, px);
-        maxX = Math.max(maxX, px);
-        minY = Math.min(minY, py);
-        maxY = Math.max(maxY, py);
-      }
-      const rel = drag.pts.map((v, i) => (i % 2 === 0 ? v - minX : v - minY));
+      const { minX, minY, maxX, maxY, rel } = relativeStroke(drag.pts);
       store.applyLocal(
         drag.id,
         { x: minX, y: minY, w: maxX - minX, h: maxY - minY, points: rel },
@@ -220,18 +368,28 @@ export function Board({ store }: { store: BoardStore }) {
         }
         store.setTool("select");
         store.select(drag.id);
+      } else if (drag.mode === "pen" && drag.pts.length >= 6) {
+        const { minX, minY, maxX, maxY, rel } = relativeStroke(drag.pts);
+        const simplified = simplifyPolyline(
+          rel,
+          1.5 / Math.max(0.5, viewportRef.current.scale)
+        );
+        store.applyLocal(drag.id, {
+          x: minX,
+          y: minY,
+          w: maxX - minX,
+          h: maxY - minY,
+          points: simplified,
+        });
       }
       store.flush();
     }
   };
 
   const onDoubleClick = (e: React.MouseEvent) => {
-    const rect = canvasRef.current!.getBoundingClientRect();
-    const hit = hitTestEntities(
-      store.doc.getShapes(),
-      e.clientX - rect.left,
-      e.clientY - rect.top
-    );
+    const screen = toScreenLocal(e);
+    const { x, y } = toWorld(screen.x, screen.y);
+    const hit = ensureSpatialIndex().hitTest(x, y);
     if (hit?.type === "note") {
       store.select(hit.id);
       setEditing(hit.id);
@@ -244,9 +402,27 @@ export function Board({ store }: { store: BoardStore }) {
     setEditing(null);
   };
 
+  const zoomStep = (factor: number) => {
+    const canvas = canvasRef.current;
+    const cx = canvas ? canvas.clientWidth / 2 : 0;
+    const cy = canvas ? canvas.clientHeight / 2 : 0;
+    const vp = viewportRef.current;
+    const wx = (cx - vp.offsetX) / vp.scale;
+    const wy = (cy - vp.offsetY) / vp.scale;
+    const nextScale = Math.min(4, Math.max(0.2, vp.scale * factor));
+    updateViewport({
+      scale: nextScale,
+      offsetX: cx - wx * nextScale,
+      offsetY: cy - wy * nextScale,
+    });
+  };
+
   const editShape = editing ? store.doc.getShape(editing) : undefined;
-  const cursorClass =
-    store.tool === "select" ? "board select-tool" : "board draw-tool";
+  const cursorClass = spacePressed
+    ? "board pan-tool"
+    : store.tool === "select"
+      ? "board select-tool"
+      : "board draw-tool";
 
   return (
     <div className={cursorClass}>
@@ -263,10 +439,12 @@ export function Board({ store }: { store: BoardStore }) {
           key={editShape.id}
           className="note-editor"
           style={{
-            left: editShape.x + 10,
-            top: editShape.y + 10,
-            width: Math.max(100, editShape.w - 20),
-            height: Math.max(60, editShape.h - 20),
+            left: editShape.x * viewport.scale + viewport.offsetX + 10 * viewport.scale,
+            top: editShape.y * viewport.scale + viewport.offsetY + 10 * viewport.scale,
+            width: Math.max(80, (editShape.w - 20) * viewport.scale),
+            height: Math.max(48, (editShape.h - 20) * viewport.scale),
+            fontSize: `${14 * viewport.scale}px`,
+            lineHeight: `${19 * viewport.scale}px`,
           }}
           autoFocus
           defaultValue={editShape.text ?? ""}
@@ -282,15 +460,59 @@ export function Board({ store }: { store: BoardStore }) {
           }}
         />
       )}
+      <div className="zoom-hud">
+        <button
+          type="button"
+          className="zoom-btn"
+          title="Zoom out"
+          onClick={() => zoomStep(0.85)}
+        >
+          −
+        </button>
+        <button
+          type="button"
+          className="zoom-btn zoom-pct"
+          title="Reset zoom & pan (Ctrl+0)"
+          onClick={() => updateViewport({ offsetX: 0, offsetY: 0, scale: 1 })}
+        >
+          {Math.round(viewport.scale * 100)}%
+        </button>
+        <button
+          type="button"
+          className="zoom-btn"
+          title="Zoom in"
+          onClick={() => zoomStep(1.18)}
+        >
+          +
+        </button>
+        <span className="zoom-hint">Space+drag pan · Wheel zoom</span>
+      </div>
     </div>
   );
 }
 
-let gridPattern: CanvasPattern | null = null;
+function relativeStroke(pts: number[]) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i += 2) {
+    const px = pts[i]!;
+    const py = pts[i + 1]!;
+    minX = Math.min(minX, px);
+    maxX = Math.max(maxX, px);
+    minY = Math.min(minY, py);
+    maxY = Math.max(maxY, py);
+  }
+  const rel = pts.map((v, i) => (i % 2 === 0 ? v - minX : v - minY));
+  return { minX, minY, maxX, maxY, rel };
+}
 
 function draw(
   canvas: HTMLCanvasElement | null,
   store: BoardStore,
+  spatial: SpatialIndex,
+  vp: Viewport,
   editingId: string | null
 ) {
   if (!canvas) return;
@@ -309,42 +531,61 @@ function draw(
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
-  drawGrid(ctx, w, h);
-  for (const s of store.doc.getShapes()) {
-    createEntity(s).draw(ctx, { editingId });
+  drawGrid(ctx, w, h, vp);
+
+  ctx.save();
+  ctx.translate(vp.offsetX, vp.offsetY);
+  ctx.scale(vp.scale, vp.scale);
+
+  // Viewport frustum culling: render only entities visible on screen
+  const visibleBounds: EntityBounds = {
+    x: -vp.offsetX / vp.scale - 32,
+    y: -vp.offsetY / vp.scale - 32,
+    w: w / vp.scale + 64,
+    h: h / vp.scale + 64,
+  };
+  for (const entity of spatial.queryViewport(visibleBounds)) {
+    entity.draw(ctx, { editingId });
   }
+
   const sel: Shape | undefined = store.selection
     ? store.doc.getShape(store.selection)
     : undefined;
   if (sel) {
     createEntity(sel).drawSelection(ctx);
   }
+
   for (const p of store.peers.values()) {
-    if (p.cursor) drawCursor(ctx, p);
+    if (p.cursor) drawCursor(ctx, p, vp.scale);
+  }
+  ctx.restore();
+}
+
+function drawGrid(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  vp: Viewport
+) {
+  const step = 24 * vp.scale;
+  if (step < 8) return;
+  const startX = ((vp.offsetX % step) + step) % step;
+  const startY = ((vp.offsetY % step) + step) % step;
+
+  ctx.fillStyle = "rgba(255,255,255,0.08)";
+  for (let x = startX; x < w; x += step) {
+    for (let y = startY; y < h; y += step) {
+      ctx.fillRect(x, y, 1.5, 1.5);
+    }
   }
 }
 
-function drawGrid(ctx: CanvasRenderingContext2D, w: number, h: number) {
-  if (!gridPattern) {
-    const tile = document.createElement("canvas");
-    tile.width = tile.height = 24;
-    const tc = tile.getContext("2d")!;
-    tc.fillStyle = "rgba(255,255,255,0.07)";
-    tc.beginPath();
-    tc.arc(1.5, 1.5, 1.2, 0, Math.PI * 2);
-    tc.fill();
-    gridPattern = ctx.createPattern(tile, "repeat");
-  }
-  if (gridPattern) {
-    ctx.fillStyle = gridPattern;
-    ctx.fillRect(0, 0, w, h);
-  }
-}
-
-function drawCursor(ctx: CanvasRenderingContext2D, p: Peer) {
+function drawCursor(ctx: CanvasRenderingContext2D, p: Peer, scale: number) {
   const { x, y } = p.cursor!;
+  const invScale = 1 / scale;
   ctx.save();
   ctx.translate(x, y);
+  ctx.scale(invScale, invScale);
   ctx.beginPath();
   ctx.moveTo(0, 0);
   ctx.lineTo(0, 16);

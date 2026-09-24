@@ -30,6 +30,8 @@ export class WhiteboardDoc {
   readonly clock: LamportClock;
   private shapes = new Map<string, Map<string, Cell>>();
   private readonly changes = new Subject<DocChangeEvent>();
+  private cachedShapes: Shape[] | null = null;
+  private cachedMaxZ: string | null | undefined = undefined;
 
   constructor(site: string) {
     this.clock = new LamportClock(site);
@@ -51,6 +53,10 @@ export class WhiteboardDoc {
     const cur = fields.get(op.field);
     if (cur && compareTs(op.ts, cur.ts) <= 0) return false;
     fields.set(op.field, { value: op.value, ts: op.ts });
+    this.cachedShapes = null;
+    if (op.field === 'z') {
+      this.cachedMaxZ = undefined;
+    }
     if (notify) {
       this.changes.notify({
         source: 'remote',
@@ -114,8 +120,12 @@ export class WhiteboardDoc {
     return shape as unknown as Shape;
   }
 
-  /** Live shapes sorted by fractional z-index, ties broken by id. */
+  /**
+   * Live shapes sorted by fractional z-index, ties broken by id.
+   * Cached across reads until a mutation invalidates the projection.
+   */
   getShapes(): Shape[] {
+    if (this.cachedShapes) return this.cachedShapes;
     const out: Shape[] = [];
     for (const id of this.shapes.keys()) {
       const s = this.getShape(id);
@@ -127,17 +137,45 @@ export class WhiteboardDoc {
       if (za === zb) return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
       return za < zb ? -1 : 1;
     });
+    this.cachedShapes = out;
     return out;
   }
 
   /** Highest z key in the doc (including tombstoned shapes), or null. */
   maxZ(): string | null {
+    if (this.cachedMaxZ !== undefined) return this.cachedMaxZ;
     let max: string | null = null;
     for (const fields of this.shapes.values()) {
       const z = fields.get('z')?.value;
       if (typeof z === 'string' && (max === null || z > max)) max = z;
     }
+    this.cachedMaxZ = max;
     return max;
+  }
+
+  /**
+   * Purge tombstoned shapes whose maximum Lamport counter across all fields
+   * is `<= causalWatermark`. Only invoke once no concurrent offline replicas can
+   * emit edits older than `causalWatermark`.
+   */
+  compactTombstones(causalWatermark: number): number {
+    let removed = 0;
+    for (const [id, fields] of this.shapes) {
+      if (fields.get('deleted')?.value !== true) continue;
+      let maxC = 0;
+      for (const cell of fields.values()) {
+        if (cell.ts.c > maxC) maxC = cell.ts.c;
+      }
+      if (maxC <= causalWatermark) {
+        this.shapes.delete(id);
+        removed++;
+      }
+    }
+    if (removed > 0) {
+      this.cachedShapes = null;
+      this.cachedMaxZ = undefined;
+    }
+    return removed;
   }
 
   /** Total tracked shape entries including tombstones. */

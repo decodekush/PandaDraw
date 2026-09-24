@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { LamportClock, compareTs } from '../src/clock';
 import { WhiteboardDoc, type DocChangeEvent } from '../src/doc';
 import { keyBetween } from '../src/fracindex';
+import { simplifyPolyline } from '../src/geometry';
 import { Subject } from '../src/observer';
 import type { Op } from '../src/types';
 
@@ -294,7 +295,7 @@ describe('fractional indexing & baseline scale diagnostics', () => {
     expect(head.length).toBeLessThanOrEqual(25);
   });
 
-  it('records baseline tombstone retention and getShapes projection characteristics', () => {
+  it('records baseline tombstone retention and supports causal-watermark compaction', () => {
     const doc = new WhiteboardDoc('bench-site');
     for (let i = 0; i < 500; i++) {
       const id = `s-${i}`;
@@ -313,7 +314,56 @@ describe('fractional indexing & baseline scale diagnostics', () => {
     }
     expect(doc.liveShapeCount).toBe(100);
     expect(doc.totalEntries).toBe(500);
-    const snapshotBytes = Buffer.byteLength(JSON.stringify(doc.serialize()), 'utf8');
-    expect(snapshotBytes).toBeGreaterThan(50_000);
+    const snapshotBefore = Buffer.byteLength(JSON.stringify(doc.serialize()), 'utf8');
+    expect(snapshotBefore).toBeGreaterThan(50_000);
+
+    // Compact tombstones older than current Lamport clock
+    const purged = doc.compactTombstones(doc.clock.current);
+    expect(purged).toBe(400);
+    expect(doc.totalEntries).toBe(100);
+    const snapshotAfter = Buffer.byteLength(JSON.stringify(doc.serialize()), 'utf8');
+    expect(snapshotAfter).toBeLessThan(snapshotBefore * 0.3);
+  });
+
+  it('caches getShapes() projection across reads until a winning op mutates the doc', () => {
+    const doc = new WhiteboardDoc('cache-site');
+    const ops = doc.set('r1', {
+      type: 'rect',
+      x: 10,
+      y: 20,
+      w: 50,
+      h: 50,
+      color: '#8ab6f9',
+      z: keyBetween(null, null),
+    });
+
+    const first = doc.getShapes();
+    const second = doc.getShapes();
+    expect(first).toBe(second);
+
+    // Duplicate/stale op must not invalidate cache
+    expect(doc.applyAll(ops, 'remote')).toBe(false);
+    expect(doc.getShapes()).toBe(first);
+
+    // Winning op invalidates cache cleanly
+    doc.set('r1', { x: 99 });
+    const third = doc.getShapes();
+    expect(third).not.toBe(first);
+    expect(third[0]?.x).toBe(99);
+  });
+
+  it('simplifies dense polylines via Ramer-Douglas-Peucker while preserving endpoints and features', () => {
+    // Collinear horizontal stroke with 100 sample points reduces to just start & end
+    const collinear: number[] = [];
+    for (let i = 0; i < 100; i++) {
+      collinear.push(i * 4, 50 + (i % 2) * 0.3);
+    }
+    const simplifiedCollinear = simplifyPolyline(collinear, 1.5);
+    expect(simplifiedCollinear).toEqual([0, 50, 396, 50.3]);
+
+    // Stroke with a sharp corner keeps the corner vertex
+    const corner = [0, 0, 25, 0, 50, 0, 50, 50, 50, 100];
+    const simplifiedCorner = simplifyPolyline(corner, 1.0);
+    expect(simplifiedCorner).toEqual([0, 0, 50, 0, 50, 100]);
   });
 });

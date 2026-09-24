@@ -553,3 +553,50 @@ textarea {
 .offline-toggle-btn:hover {
   background: rgba(255, 255, 255, 0.14);
 }
+
+.board.pan-tool canvas {
+  cursor: grab;
+}
+
+.zoom-hud {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  background: rgba(13, 21, 37, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  backdrop-filter: blur(16px);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+  z-index: 30;
+}
+
+.zoom-btn {
+  border: none;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #e5e7eb;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.zoom-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.zoom-pct {
+  min-width: 48px;
+}
+
+.zoom-hint {
+  color: #94a3b8;
+  margin-left: 4px;
+  font-size: 11px;
+}
