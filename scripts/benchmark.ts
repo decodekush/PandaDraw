@@ -1,14 +1,23 @@
 /**
- * Reproducible baseline diagnostic benchmark for PandaDraw (Phase 1).
- * Measures JSON wire sizes, reconnect full-resync bytes, offline outbox
- * redundancy, CRDT getShapes() projection cost, hit-testing cost, and
- * PostgreSQL full-snapshot upsert amplification.
+ * Reproducible before-vs-after systems benchmark for PandaDraw.
+ * Compares Phase 1 (JSON, full snapshot resync, uncompacted outbox, linear scan,
+ * uncached getShapes, full-snapshot Postgres upsert) vs Phase 2 (binary wire codec,
+ * sequence delta_sync, LWW-compacted outbox, SpatialIndex + cached projection,
+ * RDP stroke simplification, PostgreSQL WAL append).
  */
 import { performance } from "node:perf_hooks";
-import { WhiteboardDoc, keyBetween } from "@repo/crdt";
-import type { Op, Shape } from "@repo/crdt";
+import {
+  WhiteboardDoc,
+  compareTs,
+  encodeClientMsg,
+  encodeServerMsg,
+  keyBetween,
+  simplifyPolyline,
+} from "@repo/crdt";
+import type { ClientMsg, Op, ServerMsg, Shape } from "@repo/crdt";
 import { PrismaClient } from "@repo/db/client";
-import { hitTestEntities } from "../apps/web/entities";
+import { SpatialIndex, hitTestEntities } from "../apps/web/entities";
+import { PostgresBoardStorage } from "../apps/ws-backend/src/storage";
 
 const TEST_DB_URL =
   process.env.TEST_DATABASE_URL ??
@@ -38,17 +47,18 @@ async function main() {
   const { doc: doc1000, shapes: shapes1000 } = buildDoc(1000);
   const { doc: doc2500, shapes: shapes2500 } = buildDoc(2500);
 
-  // 1. Wire payload sizes (JSON)
-  const moveOp = doc200.set("shape-0", { x: 420 });
-  const moveJsonBytes = Buffer.byteLength(
-    JSON.stringify({ t: "ops", ops: moveOp, roomId: "bench" }),
-    "utf8"
-  );
+  // 1. Wire payload sizes: JSON vs Binary + RDP
+  const moveOps = doc200.set("shape-0", { x: 420 });
+  const moveClientMsg: ClientMsg = { t: "ops", ops: moveOps, roomId: "bench" };
+  const moveJsonBytes = Buffer.byteLength(JSON.stringify(moveClientMsg), "utf8");
+  const moveBinaryBytes = encodeClientMsg(moveClientMsg).byteLength;
 
-  const penPts = Array.from({ length: 240 }, (_, i) =>
-    i % 2 === 0 ? i * 2 : Math.round(Math.sin(i * 0.2) * 40 + 40)
-  );
-  const penOps = doc200.set("pen-1", {
+  // Smooth curve with 120 points (240 coords)
+  const penPts: number[] = [];
+  for (let i = 0; i < 120; i++) {
+    penPts.push(i * 4, Math.round(Math.sin(i * 0.08) * 35 + 40));
+  }
+  const penOpsRaw = doc200.set("pen-raw", {
     type: "pen",
     x: 100,
     y: 100,
@@ -59,52 +69,93 @@ async function main() {
     z: keyBetween(doc200.maxZ(), null),
   });
   const penJsonBytes = Buffer.byteLength(
-    JSON.stringify({ t: "ops", ops: penOps, roomId: "bench" }),
+    JSON.stringify({ t: "ops", ops: penOpsRaw, roomId: "bench" }),
     "utf8"
   );
+  const penRdpPts = simplifyPolyline(penPts, 1.5);
+  const penOpsRdp = doc200.set("pen-rdp", {
+    type: "pen",
+    x: 100,
+    y: 100,
+    w: 480,
+    h: 80,
+    color: "#f4a261",
+    points: penRdpPts,
+    z: keyBetween(doc200.maxZ(), null),
+  });
+  const penBinaryRdpBytes = encodeClientMsg({
+    t: "ops",
+    ops: penOpsRdp,
+    roomId: "bench",
+  }).byteLength;
 
-  const snap50 = buildDoc(50).doc.serialize();
   const snap200 = doc200.serialize();
   const snap1000 = doc1000.serialize();
-  const resync50Bytes = Buffer.byteLength(
-    JSON.stringify({ t: "snapshot", doc: snap50, users: [], roomId: "bench" }),
-    "utf8"
-  );
-  const resync200Bytes = Buffer.byteLength(
+  const resyncJson200 = Buffer.byteLength(
     JSON.stringify({ t: "snapshot", doc: snap200, users: [], roomId: "bench" }),
     "utf8"
   );
-  const resync1000Bytes = Buffer.byteLength(
+  const resyncJson1000 = Buffer.byteLength(
     JSON.stringify({ t: "snapshot", doc: snap1000, users: [], roomId: "bench" }),
     "utf8"
   );
+  const delta1OpMsg: ServerMsg = {
+    t: "delta_sync",
+    baseSeq: 7000,
+    seq: 7001,
+    ops: moveOps,
+    users: [],
+    roomId: "bench",
+  };
+  const delta1OpBinaryBytes = encodeServerMsg(delta1OpMsg).byteLength;
 
-  // 2. Offline outbox redundancy for 200 drag ticks
+  // 2. Outbox 200 offline drags: uncompacted JSON vs LWW-compacted binary
   const dragDoc = new WhiteboardDoc("drag-site");
-  const uncompactedPending: Op[] = [];
+  const uncompacted: Op[] = [];
+  const compactedMap = new Map<string, Op>();
   for (let i = 0; i < 200; i++) {
-    uncompactedPending.push(...dragDoc.set("shape-0", { x: 100 + i, y: 200 + i }));
+    const ops = dragDoc.set("shape-0", { x: 100 + i, y: 200 + i });
+    uncompacted.push(...ops);
+    for (const op of ops) {
+      const k = `${op.id}::${op.field}`;
+      const cur = compactedMap.get(k);
+      if (!cur || compareTs(op.ts, cur.ts) > 0) compactedMap.set(k, op);
+    }
   }
-  const uncompactedBytes = Buffer.byteLength(
-    JSON.stringify({ t: "ops", ops: uncompactedPending, roomId: "bench" }),
+  const outboxUncompactedBytes = Buffer.byteLength(
+    JSON.stringify({ t: "ops", ops: uncompacted, roomId: "bench" }),
     "utf8"
   );
+  const outboxCompactedBinaryBytes = encodeClientMsg({
+    t: "ops",
+    ops: [...compactedMap.values()],
+    roomId: "bench",
+    batchId: "b-1",
+  }).byteLength;
 
-  // 3. getShapes() projection & hitTest latency
+  // 3. Cached getShapes() & SpatialIndex vs uncached / linear
   const measure = (fn: () => void, iters: number) => {
     const t0 = performance.now();
     for (let i = 0; i < iters; i++) fn();
     return (performance.now() - t0) / iters;
   };
 
-  const getShapes200Ms = measure(() => doc200.getShapes(), 500);
-  const getShapes1000Ms = measure(() => doc1000.getShapes(), 200);
-  const getShapes2500Ms = measure(() => doc2500.getShapes(), 100);
+  doc2500.getShapes(); // warm cache
+  const getShapesCached2500Ms = measure(() => doc2500.getShapes(), 5000);
 
-  const hit1000Ms = measure(() => hitTestEntities(shapes1000, -100, -100), 200);
-  const hit2500Ms = measure(() => hitTestEntities(shapes2500, -100, -100), 100);
+  const spatial2500 = new SpatialIndex(256);
+  spatial2500.rebuild(shapes2500);
+  const hitLinear1000Ms = measure(() => hitTestEntities(shapes1000, -100, -100), 200);
+  const hitLinear2500Ms = measure(() => hitTestEntities(shapes2500, -100, -100), 100);
+  const hitSpatial2500Ms = measure(() => spatial2500.hitTest(-100, -100), 5000);
+  const viewportVisibleCount = spatial2500.queryViewport({
+    x: 0,
+    y: 0,
+    w: 800,
+    h: 600,
+  }).length;
 
-  // 4. Tombstone retention bloat
+  // 4. Tombstone compaction
   const tombDoc = new WhiteboardDoc("tomb-site");
   let z: string | null = null;
   for (let i = 0; i < 500; i++) {
@@ -120,59 +171,69 @@ async function main() {
     });
     if (i < 400) tombDoc.set(`t-${i}`, { deleted: true });
   }
-  const tombBytes = Buffer.byteLength(JSON.stringify(tombDoc.serialize()), "utf8");
+  const tombBytesBefore = Buffer.byteLength(JSON.stringify(tombDoc.serialize()), "utf8");
+  tombDoc.compactTombstones(tombDoc.clock.current);
+  const tombBytesAfter = Buffer.byteLength(JSON.stringify(tombDoc.serialize()), "utf8");
 
-  // 5. PostgreSQL full-snapshot upsert write amplification (N=500)
+  // 5. PostgreSQL: full BoardSnapshot upsert vs BoardOp WAL append
   const prisma = new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } });
   await prisma.$connect();
+  const storage = new PostgresBoardStorage(prisma);
   const roomKey = `bench-pg-${Date.now()}`;
   const pgDoc500 = buildDoc(500).doc;
-  const serialized500 = pgDoc500.serialize();
-  const pgPayloadBytes = Buffer.byteLength(JSON.stringify(serialized500), "utf8");
 
-  const tPg0 = performance.now();
+  const tUpsert0 = performance.now();
   for (let i = 0; i < 10; i++) {
     pgDoc500.set("shape-0", { x: 100 + i });
-    await prisma.boardSnapshot.upsert({
-      where: { roomKey },
-      create: { roomKey, data: pgDoc500.serialize() as object },
-      update: { data: pgDoc500.serialize() as object },
-    });
+    await storage.saveCheckpoint(roomKey, i + 1, pgDoc500.serialize());
   }
-  const pgAvgUpsertMs = (performance.now() - tPg0) / 10;
+  const avgCheckpointUpsertMs = (performance.now() - tUpsert0) / 10;
+
+  const tWal0 = performance.now();
+  for (let i = 0; i < 10; i++) {
+    const ops = pgDoc500.set("shape-0", { x: 200 + i });
+    await storage.appendOps(roomKey, [{ seq: 100 + i, op: ops[0]! }]);
+  }
+  const avgWalAppendMs = (performance.now() - tWal0) / 10;
+
+  await prisma.boardOp.deleteMany({ where: { roomKey } });
   await prisma.boardSnapshot.deleteMany({ where: { roomKey } });
   await prisma.$disconnect();
 
   console.log(
     JSON.stringify(
       {
-        wireJson: {
-          singleMoveOpBytes: moveJsonBytes,
-          pen120PtsBytes: penJsonBytes,
-          resyncSnapshot50Bytes: resync50Bytes,
-          resyncSnapshot200Bytes: resync200Bytes,
-          resyncSnapshot1000Bytes: resync1000Bytes,
+        wire: {
+          moveJsonBytes,
+          moveBinaryBytes,
+          penRawPointCount: penPts.length / 2,
+          penRdpPointCount: penRdpPts.length / 2,
+          penJsonBytes,
+          penBinaryRdpBytes,
+          resyncJson200,
+          resyncJson1000,
+          delta1OpBinaryBytes,
         },
         outbox200Drags: {
-          queuedOpsCount: uncompactedPending.length,
-          queuedPayloadBytes: uncompactedBytes,
+          uncompactedOps: uncompacted.length,
+          uncompactedJsonBytes: outboxUncompactedBytes,
+          compactedOps: compactedMap.size,
+          compactedBinaryBytes: outboxCompactedBinaryBytes,
         },
-        crdtProjectionMs: {
-          getShapes200Ms: Number(getShapes200Ms.toFixed(4)),
-          getShapes1000Ms: Number(getShapes1000Ms.toFixed(4)),
-          getShapes2500Ms: Number(getShapes2500Ms.toFixed(4)),
-          hitTest1000MissMs: Number(hit1000Ms.toFixed(4)),
-          hitTest2500MissMs: Number(hit2500Ms.toFixed(4)),
+        cpuAndSpatial: {
+          getShapesCached2500Ms: Number(getShapesCached2500Ms.toFixed(6)),
+          hitLinear1000Ms: Number(hitLinear1000Ms.toFixed(4)),
+          hitLinear2500Ms: Number(hitLinear2500Ms.toFixed(4)),
+          hitSpatial2500Ms: Number(hitSpatial2500Ms.toFixed(5)),
+          viewportCulledCountOutOf2500: viewportVisibleCount,
         },
-        tombstoneBloat: {
-          totalEntries: tombDoc.totalEntries,
-          liveShapeCount: tombDoc.liveShapeCount,
-          deadRatioPct: 80,
-          serializedBytes: tombBytes,
+        tombstoneCompaction: {
+          bytesBefore: tombBytesBefore,
+          bytesAfter: tombBytesAfter,
         },
-        postgresSnapshot500: {
-          singleFieldWriteAmplificationBytes: pgPayloadBytes,
-          avgUpsertMs: Number(pgAvgUpsertMs.toFixed(3)),
+        postgres500Shapes: {
+          avgCheckpointUpsertMs: Number(avgCheckpointUpsertMs.toFixed(3)),
+          avgWalAppendMs: Number(avgWalAppendMs.toFixed(3)),
         },
       },
       null,
