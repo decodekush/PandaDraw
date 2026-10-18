@@ -39,11 +39,12 @@ export function createHttpApp(deps: HttpAppDeps = {}): Express {
       return;
     }
 
+    const hashedPassword = await hashPassword(parsedData.data.password);
     try {
       const user = await prisma.user.create({
         data: {
           email: parsedData.data.username,
-          password: hashPassword(parsedData.data.password),
+          password: hashedPassword,
           name: parsedData.data.name,
           photo: "",
         },
@@ -88,7 +89,7 @@ export function createHttpApp(deps: HttpAppDeps = {}): Express {
       where: { email: parsedData.data.username },
     });
 
-    if (!user || !verifyPassword(parsedData.data.password, user.password)) {
+    if (!user || !(await verifyPassword(parsedData.data.password, user.password))) {
       res.status(403).json({
         message: "Invalid credentials",
       });

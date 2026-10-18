@@ -14,14 +14,14 @@ const testPrisma = new PrismaClient({
 });
 
 describe("password hashing", () => {
-  it("generates unique salted scrypt hashes and verifies accurately", () => {
-    const h1 = hashPassword("super-secret");
-    const h2 = hashPassword("super-secret");
+  it("generates unique salted scrypt hashes and verifies accurately", async () => {
+    const h1 = await hashPassword("super-secret");
+    const h2 = await hashPassword("super-secret");
     expect(h1).not.toBe(h2);
     expect(h1.includes("super-secret")).toBe(false);
-    expect(verifyPassword("super-secret", h1)).toBe(true);
-    expect(verifyPassword("wrong-pass", h1)).toBe(false);
-    expect(verifyPassword("super-secret", "malformed")).toBe(false);
+    expect(await verifyPassword("super-secret", h1)).toBe(true);
+    expect(await verifyPassword("wrong-pass", h1)).toBe(false);
+    expect(await verifyPassword("super-secret", "malformed")).toBe(false);
   });
 });
 

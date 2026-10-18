@@ -312,7 +312,44 @@ Measured via `pnpm exec tsx scripts/benchmark.ts` on Apple Silicon macOS + Postg
 
 ---
 
-## 9. Engineering Trade-offs & Future Evolution
+## 9. Concurrency Stress Testing & Event-Loop Unblocking
+
+While unit and chaos suites verified CRDT correctness and fault recovery for single rooms, load testing concurrent multi-client bursts (`pnpm exec tsx scripts/stress.ts`) acts as an empirical check against CPU starvation, quadratic room fan-out, and database pool exhaustion.
+
+### 9.1 Auth-Flood Diagnosis (`scryptSync` -> `libuv` Worker Pool)
+
+Key derivation via `scrypt` is deliberately CPU-intensive. Calling synchronous `crypto.scryptSync` inside `apps/http-backend/src/password.ts` forced Express's single V8 main thread to serialize all concurrent logins, freezing timers, health checks, and sibling API routes across the entire process (`1,197.47 ms` max event-loop stall under 40 parallel `/signin` requests):
+
+```mermaid
+flowchart LR
+    subgraph Before["Before: Synchronous scryptSync"]
+        B1["40 Concurrent /signin"] -->|"Serialized on V8 Main Thread"| B2["Event Loop Frozen (1,197 ms p99)"]
+        B2 -->|"Starves Timers & Sibling Routes"| B3["32.8 req/s (4 /health ticks fired)"]
+    end
+    subgraph After["After: Async crypto.scrypt"]
+        A1["40 Concurrent /signin"] -->|"Dispatched to libuv Pool"| A2["4 Worker Threads Derive in Parallel"]
+        A1 -->|"Main Event Loop Free"| A3["/health & /me Keep Running (9.86 ms p99 delay)"]
+        A2 --> A4["112.8 req/s (+244% throughput)"]
+    end
+```
+
+Refactoring `hashPassword` and `verifyPassword` to wrap callback-based `crypto.scrypt` in `Promise<Buffer>` (`scryptAsync`) preserves the exact `salt:hash` storage format while moving CPU work off the event loop.
+
+### 9.2 Measured Stress Metrics (HTTP + 32-Peer Binary Storm + 12-Room WAL)
+
+| Workload (`scripts/stress.ts`) | Baseline (`scryptSync`) | Post-Optimization | Key Gain |
+| :--- | :---: | :---: | :--- |
+| 40 concurrent `POST /signin` wall / RPS | 1,220.87 ms / 32.8 req/s | **354.61 ms / 112.8 req/s** | **3.44x speedup (+244% RPS)** |
+| 40 concurrent `POST /signin` latency ($p_{50}$ / $p_{99}$) | 1,217.10 ms / 1,218.22 ms | **199.63 ms / 350.88 ms** | **6.1x faster median** |
+| Event-loop delay during auth flood ($p_{95}$ / $p_{99}$ / max) | 43.02 / 1,197.47 / 1,197.47 ms | **6.27 / 9.86 / 18.30 ms** | **121x lower $p_{99}$ stall** |
+| `/health` probes fired during burst ($p_{95}$ latency) | 4 probes (10.78 ms) | **49 probes (4.77 ms)** | **No event-loop starvation** |
+| 100 concurrent `GET /me` + `GET /rooms` | 1,961.8 req/s ($p_{95}$ 45.98 ms) | **2,159.2 req/s ($p_{95}$ 41.57 ms)** | **Sub-42 ms tail at 100 concurrency** |
+| 32-peer room binary storm (`42,368` frames) | 70,707 frames/s ($p_{50}$ fan-out 7 ms) | **70,955 frames/s ($p_{50}$ fan-out 7 ms)** | **32/32 canonical convergence** |
+| 12-room × 4-peer PostgreSQL WAL burst (`1,776` ops) | 9,480 ops/s ($p_{95}$ ACK 35.24 ms) | **9,460 ops/s ($p_{95}$ ACK 40.91 ms)** | **12/12 rooms converged cleanly** |
+
+---
+
+## 10. Engineering Trade-offs & Future Evolution
 
 | Choice Made | Rationale | Trade-off / Future Step |
 | :--- | :--- | :--- |

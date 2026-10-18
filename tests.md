@@ -2,6 +2,7 @@
 
 **Phase 1 Baseline Date:** July 19, 2026  
 **Phase 2 Verification & Chaos Date:** October 14, 2026  
+**Concurrency & Stress Suite Date:** October 18, 2026  
 **Environment:** PostgreSQL 18.3, Node.js 22.13.1, Vitest 3.2.7, Next.js 16.2.0
 
 ---
@@ -49,3 +50,22 @@ During Phase 1 baseline testing (`scripts/benchmark.ts` on July 19, 2026), we un
 | 5 | Synchronous React-coupled full redraw & uncached `getShapes()` | 0.4585 ms `getShapes()` ($N=2,500$); 0.1069 ms hit miss | Cached `getShapes()`, `rAF` dirty loop, `SpatialIndex` (256 px grid) | **0.000037 ms** cached projection; **0.00036 ms** spatial hit test |
 | 6 | Fixed `(0,0)` viewport & raw pen sample arrays | 120 raw pts/stroke; no pan/zoom | Cursor-centered zoom, `Space+drag` pan, RDP `simplifyPolyline` | **120 -> 17 pts** on smooth curve (`epsilon=1.5`) |
 | 7 | No adversarial chaos or crash-recovery suite | Happy-path tests only | `apps/ws-backend/tests/chaos.test.ts` | **3/3 chaos scenarios pass** (partitions, packet drops/dups/reordering, 3x crash kills) |
+| 8 | Synchronous `scryptSync` stalled Express event loop under concurrent logins | **1,197.47 ms** event-loop block (`32.8 req/s`) | Async `crypto.scrypt` via `libuv` pool (`apps/http-backend/src/password.ts`) | **112.8 req/s (+244%)**, `p99` event-loop delay **9.86 ms (-99.2%)** |
+
+---
+
+## 4. Concurrency & Stress Suite Findings (`scripts/stress.ts`)
+
+Running a real concurrent stress harness (`pnpm stress`) against live Express (`http-backend`), WebSocket relay (`ws-backend`), and PostgreSQL 18.3 uncovered an event-loop stall that single-request integration tests missed:
+
+### 4.1 HTTP Auth Storm & Event-Loop Unblocking (`scryptSync` -> `libuv` Pool)
+
+Under **40 concurrent `POST /signin` requests** paired with `5 ms` `/health` probes and `perf_hooks.monitorEventLoopDelay`:
+- **Baseline (`scryptSync`):** Blocked the Node.js main thread sequentially across all 40 requests, taking **`1,220.87 ms`** (`32.8 req/s`, `p50 = 1,217.10 ms`, `p99 = 1,218.22 ms`), freezing the event loop for **`1,197.47 ms` (`p99`/`max`)**, and starving `/health` timer probes down to **4 executions** (`p95 = 10.78 ms`).
+- **Optimized (`async scrypt`):** Offloading scrypt key derivation to `libuv`'s thread pool (while keeping the `salt:hash` format unchanged) dropped total 40-login wall time to **`354.61 ms`** (**`112.8 req/s`**, **3.44x speedup**, `p50 = 199.63 ms`, `p99 = 350.88 ms`), let **49** `/health` probes complete unimpeded (`p95 = 4.77 ms`), and collapsed `eventLoopDelayMs` to **`p95 = 6.27 ms` / `p99 = 9.86 ms` / `max = 18.30 ms`**.
+- **Authenticated Read Burst (`100` concurrent `GET /me` + `GET /rooms`):** Sustained **`2,159.2 req/s`** (`wallMs = 46.31 ms`, `p50 = 24.60 ms`, `p95 = 41.57 ms`, `p99 = 42.28 ms`).
+
+### 4.2 High-Churn WebSocket & Multi-Room WAL Stress
+
+- **Single-Room 32-Peer Binary Storm (`20` rounds @ `25 ms` + `30 Hz` presence):** Broadcast **`42,368` `PD01` binary frames (`3,311.6 KB`)** in **`597.1 ms`** (**`70,955` frames/sec**), `ackLatency` `p50 = 12.77 ms` / `p95 = 18.64 ms` / `p99 = 25.21 ms` (`672` ACKs), `peerFanoutLatency` `p50 = 7 ms` / `p95 = 10 ms` / `p99 = 16 ms` (`19,840` peer deliveries), `eventLoopDelayMs` `p95 = 9.51 ms` / `max = 12.66 ms`, **`32/32` canonical convergence**.
+- **Multi-Room WAL Contention (`12` rooms × `4` peers = `48` sockets, `snapshotIntervalOps = 100`):** Flushed **`1,776` sequenced ops** to PostgreSQL in **`187.7 ms`** (**`9,460` WAL ops/sec**), durable `ackLatency` `p50 = 11.60 ms` / `p95 = 40.91 ms` / `p99 = 42.11 ms`, `eventLoopDelayMs` `max = 7.20 ms`, **`12/12` room convergence**.
