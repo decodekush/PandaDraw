@@ -17,10 +17,96 @@ A distributed, real-time collaborative whiteboard engineered in TypeScript, Reac
 
 ---
 
+## Architecture Diagrams
+
+### End-to-End Collaborative Sync & Storage Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client["Browser Client (apps/web)"]
+        direction TB
+        UI["Canvas2D Renderer + rAF Loop"]
+        SPATIAL["SpatialIndex (256px Grid + Frustum Cull)"]
+        ENT["Polymorphic CanvasEntity Hierarchy"]
+        STORE["BoardStore (Observer + 40ms Coalescing)"]
+        DOC["WhiteboardDoc (LWW-Map CRDT + Cached Shapes)"]
+        CONN["Connection (PD01 Codec + LWW Outbox + ACKs)"]
+        LS[("localStorage (doc, outbox, seq)")]
+
+        UI --> SPATIAL --> ENT --> STORE --> DOC
+        STORE --> CONN <--> LS
+    end
+
+    subgraph Backend["Backend Services & Persistence"]
+        direction TB
+        HTTP["http-backend (Express 5 + async libuv scrypt + JWT)"]
+        WS["ws-backend (Room Relay + Monotonic seq + Binary PD01)"]
+        WAL["5ms Group-Commit WAL Flusher + Checkpoint Scheduler"]
+        PG[("PostgreSQL (User, Room, BoardOp WAL, BoardSnapshot)")]
+
+        WS --> WAL --> PG
+        HTTP <-->|"Prisma ORM"| PG
+    end
+
+    subgraph Peer["Remote Collaborators"]
+        PEER_WS["Binary Clients B..N (lastSeq Cursor)"]
+    end
+
+    CONN <-->|"Binary Frames: hello, ops, delta_sync, ack, presence"| WS
+    WS -.->|"sub-1ms Winning-Op Fanout"| PEER_WS
+```
+
+### Offline Partition Recovery & Eliminating Full Resyncs (`delta_sync`)
+
+```mermaid
+sequenceDiagram
+    participant C1 as Client A (Online)
+    participant S as ws-backend (Room seq = 100)
+    participant PG as PostgreSQL (BoardOp WAL)
+    participant C2 as Client B (Offline / Partitioned at seq = 100)
+
+    Note over C2: Network drops; user drags shape 200 times
+    C2->>C2: pendingMap compacts 400 drag ops -> 2 ops (x, y = 51 B)
+
+    C1->>S: PD01 Binary ops (batchId="a-1", move shape-3)
+    S->>S: WhiteboardDoc.applyAllResult() -> 1 winning op (seq=101)
+    S->>PG: 5ms Group-Commit INSERT INTO BoardOp (seq=101)
+    S-->>C1: Binary ack (batchId="a-1", seq=101)
+
+    Note over C2: Connection restored
+    C2->>S: Binary hello (lastSeq=100, binary=true)
+    S->>PG: loadOpsSince(room, sinceSeq=100)
+    S-->>C2: Binary delta_sync (ops=[seq 101], 44 B instead of 339 KB!)
+    C2->>S: Binary ops (compacted outbox [x, y], 51 B)
+    S->>PG: Group-Commit INSERT (seq=102..103)
+    S-->>C1: Broadcast winning ops (seq=102..103)
+    S-->>C2: Binary ack (seq=103)
+```
+
+### High-FPS Client Render & Interaction Pipeline
+
+```mermaid
+flowchart LR
+    PTR["Pointer Drag / Pen Move"] -->|"Pen Stroke Complete"| RDP["RDP Simplify (120 -> 17 pts)"]
+    PTR -->|"Drag"| COAL["40ms Coalescing"]
+    RDP --> CRDT["WhiteboardDoc LWW Merge"]
+    COAL --> CRDT
+    REMOTE["Remote delta_sync / ops"] --> CRDT
+    CRDT -->|"Winning Op -> Invalidate Cache"| OBS["Typed Subject Observer"]
+    CRDT -->|"Cached Reference Changed"| GRID["Rebuild 256px SpatialIndex"]
+    OBS -->|"Mark dirtyRef = true"| RAF["requestAnimationFrame Loop"]
+    RAF -->|"queryViewport(camera)"| CULL["Visible Entities Only"]
+    GRID --> CULL
+    CULL --> DRAW["Polymorphic entity.draw(ctx)"]
+```
+
+---
+
 ## Documentation
 
-- **[`Engineering.md`](./Engineering.md)** — Deep systems architecture, Mermaid sequence & class diagrams, binary frame layout, WAL group-commit derivations, engineering trade-offs, and verified before/after benchmarks.
-- **[`tests.md`](./tests.md)** — Unit, integration, and chaos testing matrix (52 tests across 10 files) and diagnostic bottleneck resolution log.
+- **[`results.md`](./results.md)** — Complete empirical metrics, test methodologies, and first-principles explanations of every optimization (bandwidth, DB WAL, spatial index, chaos & concurrent stress).
+- **[`Engineering.md`](./Engineering.md)** — Deep systems architecture, Mermaid sequence & class diagrams, binary frame layout, WAL group-commit derivations, and engineering trade-offs.
+- **[`tests.md`](./tests.md)** — Unit, integration, chaos, and concurrent stress test report (**52/52** Vitest tests across 10 files).
 
 ---
 
@@ -42,8 +128,10 @@ PandaDraw/
 │   └── ws-backend/         # WebSocket CRDT relay, group-commit WAL & binary delta sync (port 8080)
 ├── scripts/
 │   ├── demo-peer.ts        # Headless multiplayer binary peer simulator
-│   └── benchmark.ts        # Quantitative before/after systems benchmark suite
-├── Engineering.md          # Systems design, diagrams, and benchmark analysis
+│   ├── benchmark.ts        # Quantitative before/after systems benchmark suite
+│   └── stress.ts           # Concurrent HTTP auth flood + 32-peer WS storm + multi-room WAL stress
+├── Engineering.md          # Systems design, diagrams, and architecture notes
+├── results.md              # Full empirical metrics & derivations for every optimization
 └── tests.md                # Comprehensive test report & findings
 ```
 
@@ -77,12 +165,14 @@ With `ws-backend` running, open `http://localhost:3000/room/1` and run:
 pnpm demo:peer 1
 ```
 
-### Verify Build, Types, Lint & Tests
+### Verify Build, Types, Lint, Tests & Benchmarks
 ```bash
 pnpm build
 pnpm check-types
 pnpm lint
 pnpm test
+pnpm exec tsx scripts/benchmark.ts
+pnpm stress
 ```
 
 ## License
